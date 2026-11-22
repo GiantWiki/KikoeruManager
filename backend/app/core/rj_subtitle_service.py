@@ -211,12 +211,53 @@ class RJSubtitleService:
         audio_files.sort()
         return audio_files
 
-    def _count_existing_subtitles(self, folder: Path) -> int:
-        subtitle_dir = folder / 'subtitles'
-        if not subtitle_dir.exists():
+    def _count_root_level_subtitles(self, folder: Path) -> int:
+        """统计作品根目录下「直接存放」的字幕文件（仅一层，不递归）。
+
+        平铺发布模式（publish_mode='flat'）会把字幕写到作品根目录，而不是
+        subtitles/ 子目录，因此既存字幕检测必须能看到根目录这一层的字幕。
+        只扫描根目录直接子项：不进入任何子目录，避免把嵌套目录（含 subtitles/）
+        的字幕重复计数；只认 SUBTITLE_EXTENSIONS，音频文件不会被当成字幕。
+        """
+        try:
+            entries = list(os.scandir(folder))
+        except (FileNotFoundError, NotADirectoryError, PermissionError, OSError):
             return 0
 
         count = 0
+        for entry in entries:
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            if os.path.splitext(entry.name)[1].lower() in self.SUBTITLE_EXTENSIONS:
+                count += 1
+        return count
+
+    def _count_existing_subtitles(
+        self,
+        folder: Path,
+        *,
+        include_root_subtitles: bool = True,
+    ) -> int:
+        """统计作品目录中已存在的字幕数量。
+
+        - subtitles/ 子目录：递归统计，语义与历史实现保持一致；
+        - 作品根目录：仅在 include_root_subtitles=True 时统计直接存放的字幕
+          （平铺发布模式），仅一层不递归，因此不会重复计数。
+
+        include_root_subtitles=False 供「删除已存在字幕」流程使用：该流程只
+        删除 subtitles/ 子目录，根目录字幕不会被删除，计入删除数会虚报。
+        """
+        count = 0
+        if include_root_subtitles:
+            count += self._count_root_level_subtitles(folder)
+
+        subtitle_dir = folder / 'subtitles'
+        if not subtitle_dir.is_dir():
+            return count
+
         for root, _dirs, files in os.walk(subtitle_dir):
             for file in files:
                 if os.path.splitext(file)[1].lower() in self.SUBTITLE_EXTENSIONS:
@@ -226,6 +267,25 @@ class RJSubtitleService:
     def _is_remote_subtitles_relative_path(self, relative_path: str) -> bool:
         normalized = str(PurePosixPath(relative_path or '')).replace('\\', '/').lower().lstrip('/')
         return normalized == 'subtitles' or normalized.startswith('subtitles/')
+
+    def _is_remote_root_level_subtitle(self, item: Dict) -> bool:
+        """判断远端条目是否为「作品根目录下直接存放」的字幕文件。
+
+        平铺发布模式（publish_mode='flat'）会把字幕写到远端作品根目录，而不是
+        subtitles/ 子目录，因此既存字幕检测必须能看到根目录这一层。只认
+        relative_path 恰好一层的文件（不含 '/'）：不递归进入任何子目录（含
+        subtitles/），避免与 subtitles/ 子树统计重复计数；只认 SUBTITLE_EXTENSIONS，
+        远端音频文件不会被当成字幕。
+        """
+        if item.get('is_directory') is True or item.get('isdir') is True or item.get('type') == 'dir':
+            return False
+        relative_path = str(item.get('relative_path') or item.get('name') or '').strip()
+        if not relative_path:
+            return False
+        normalized = str(PurePosixPath(relative_path)).replace('\\', '/').strip('/').lower()
+        if not normalized or normalized == 'subtitles' or '/' in normalized:
+            return False
+        return os.path.splitext(normalized)[1] in self.SUBTITLE_EXTENSIONS
 
     def _collect_remote_audio_entries(self, items: List[Dict]) -> List[Dict]:
         audio_entries = []
@@ -244,14 +304,38 @@ class RJSubtitleService:
         audio_entries.sort(key=lambda item: item.get('relative_path') or item.get('name') or '')
         return audio_entries
 
-    def _count_remote_existing_subtitles(self, items: List[Dict]) -> int:
+    def _count_remote_existing_subtitles(
+        self,
+        items: List[Dict],
+        *,
+        include_root_subtitles: bool = True,
+    ) -> int:
+        """统计远端作品目录中已存在的字幕数量。
+
+        - subtitles/ 子树：保持历史口径，统计 relative_path 以 subtitles/ 开头的条目；
+        - 作品根目录：仅在 include_root_subtitles=True 时统计「平铺发布」直接写到
+          作品根目录的字幕（relative_path 恰好一层），不递归，因此不会重复计数；
+        - 同一 relative_path 只计一次，重复条目不会重复计数。
+
+        include_root_subtitles=False 供「删除已存在字幕」流程使用：该流程只删除远端
+        subtitles/ 目录，根目录（平铺）字幕不会被删除，计入删除数会虚报。
+        """
         count = 0
+        counted_paths: set = set()
         for item in items:
             relative_path = item.get('relative_path') or item.get('name') or ''
             if not self._is_remote_subtitles_relative_path(relative_path):
+                if not include_root_subtitles:
+                    continue
+                if not self._is_remote_root_level_subtitle(item):
+                    continue
+            if os.path.splitext(item.get('name') or '')[1].lower() not in self.SUBTITLE_EXTENSIONS:
                 continue
-            if os.path.splitext(item.get('name') or '')[1].lower() in self.SUBTITLE_EXTENSIONS:
-                count += 1
+            identity = str(PurePosixPath(str(relative_path))).replace('\\', '/').lower().lstrip('/')
+            if identity in counted_paths:
+                continue
+            counted_paths.add(identity)
+            count += 1
         return count
 
     async def check_kikoeru_existing_subtitles(self, rjcode: str) -> Dict[str, Any]:
@@ -1998,7 +2082,12 @@ class RJSubtitleService:
                     raise RuntimeError('远程库存未配置群晖连接参数')
                 folder_info = await manager.folder_contents(library_id, folder_path, prefer_index=False)
                 remote_items = folder_info.get('items') or []
-                deleted_subtitles = self._count_remote_existing_subtitles(remote_items)
+                # 远端删除路径只删 subtitles/ 子树；平铺到作品根目录的字幕不会被删除，
+                # 因此删除计数排除根目录字幕，避免虚报 deleted_subtitles。
+                deleted_subtitles = self._count_remote_existing_subtitles(
+                    remote_items,
+                    include_root_subtitles=False,
+                )
                 subtitle_dir = manager._normalize_remote_path(str(PurePosixPath(folder_path) / 'subtitles'))
                 client = manager.get_cached_synology_client(library.synology)
                 try:
@@ -2015,7 +2104,9 @@ class RJSubtitleService:
         folder = Path(folder_path)
         subtitle_path = folder / 'subtitles'
         subtitle_dir = str(subtitle_path)
-        deleted_subtitles = self._count_existing_subtitles(folder)
+        # 只删除 subtitles/ 子目录；根目录（平铺模式）字幕不会被删除，
+        # 因此删除计数排除根目录字幕，避免虚报 deleted_subtitles。
+        deleted_subtitles = self._count_existing_subtitles(folder, include_root_subtitles=False)
         if subtitle_path.exists():
             await asyncio.to_thread(shutil.rmtree, subtitle_path)
         return {

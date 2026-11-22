@@ -4636,6 +4636,8 @@ const subtitleOptions = ref({
 
   namingStrategy: 'audio',
 
+  publishMode: 'subdir',
+
   useFilterRules: false,
 
   subtitleFilterRules: [],
@@ -9104,6 +9106,8 @@ function normalizeRJSubtitleOptions (source = {}) {
 
     namingStrategy: ['audio', 'subtitle'].includes(namingStrategy) ? namingStrategy : 'audio',
 
+    publishMode: normalizeRJSubtitlePublishMode(source?.publishMode ?? source?.publish_mode),
+
     useFilterRules: source?.useFilterRules ?? source?.use_filter_rules ?? false,
 
     subtitleFilterRules: Array.isArray(subtitleFilterRules) ? subtitleFilterRules.map(rule => normalizeSubtitleFilterRule(rule)) : [],
@@ -13313,6 +13317,15 @@ function buildSubtitleScanTargetResultKey (item = {}) {
 
 
 
+// 字幕发布目标：subdir=作品目录下 subtitles 子文件夹（默认）；flat=平铺到音频根目录。
+function normalizeRJSubtitlePublishMode (value) {
+
+  return String(value || '').trim().toLowerCase() === 'flat' ? 'flat' : 'subdir'
+
+}
+
+
+
 function normalizeRJSubtitleScanDepth (value) {
 
   const normalized = Number.parseInt(value, 10)
@@ -13366,6 +13379,10 @@ async function loadRJSubtitlePreferences () {
       nextOptions = normalizeRJSubtitleOptions({
 
         ...data.rj_subtitle,
+
+        // publishMode 是纯前端偏好（后端 rj_subtitle 配置暂无该字段），始终沿用本地值。
+
+        publishMode: localSaved?.publishMode,
 
         aiMatchMode: localSaved?.aiMatchMode ?? data.ai_subtitle_matching?.default_mode,
 
@@ -18984,6 +19001,8 @@ async function applySubtitleManualPairs () {
 
         namingStrategy: effectiveNamingStrategy,
 
+        publishMode: normalizeRJSubtitlePublishMode(subtitleOptions.value.publishMode),
+
         pairChanges,
 
         folderPath: subtitleInspectorInfo.value.folderPath || matchedSelectionItem.folder_path || '',
@@ -19001,6 +19020,8 @@ async function applySubtitleManualPairs () {
         deletedSubtitles: unusedSubtitleRows.length,
 
         namingStrategy: effectiveNamingStrategy,
+
+        publishMode: normalizeRJSubtitlePublishMode(subtitleOptions.value.publishMode),
 
         currentStep: `${buildSubtitleManualMatchSummary({ appliedPairs: appliedPairCount, deletedSubtitles: unusedSubtitleRows.length })}，可继续重新筛选后再次应用`
 

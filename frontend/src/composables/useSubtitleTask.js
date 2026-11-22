@@ -1122,6 +1122,7 @@ export function useSubtitleTask ({
         manual_match_applied_pairs: payload.appliedPairs ?? task.manual_match_applied_pairs ?? 0,
         manual_match_deleted_subtitles: payload.deletedSubtitles ?? task.manual_match_deleted_subtitles ?? 0,
         naming_strategy: payload.namingStrategy || task.naming_strategy || 'audio',
+        publish_mode: payload.publishMode || task.publish_mode || 'subdir',
         current_step: payload.currentStep || task.current_step
       }
     })

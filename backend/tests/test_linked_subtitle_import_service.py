@@ -333,6 +333,195 @@ async def test_finalize_manual_match_task_allows_fewer_subtitles_than_pairs():
     )
 
 
+def _make_local_publish_service():
+    service = object.__new__(LinkedSubtitleImportService)
+    library = SimpleNamespace(id="local-library", name="Local", type="local")
+    service.library_manager = SimpleNamespace(
+        get_library_definition=lambda _library_id: library,
+    )
+    service.subtitle_service = SimpleNamespace(SUBTITLE_EXTENSIONS={".vtt", ".srt", ".ass"})
+    service._cleanup_empty_workbench_shell = Mock()
+    service._notify_index_after_subtitle_publish = Mock()
+    service.invalidate_target_folder_summary_cache = Mock()
+    return service, library
+
+
+@pytest.mark.asyncio
+async def test_publish_workbench_default_still_replaces_only_subtitles_directory(tmp_path):
+    service, library = _make_local_publish_service()
+    target_folder = tmp_path / "RJ0001"
+    subtitle_target = target_folder / "subtitles"
+    subtitle_target.mkdir(parents=True)
+    (subtitle_target / "old.vtt").write_text("old subtitle", encoding="utf-8")
+    audio = target_folder / "track01.flac"
+    audio.write_bytes(b"original audio bytes")
+    workbench_root = tmp_path / "workbench"
+    workbench_subtitles = workbench_root / "subtitles"
+    workbench_subtitles.mkdir(parents=True)
+    (workbench_subtitles / "new.vtt").write_text("new subtitle", encoding="utf-8")
+
+    result = await service._publish_workbench_to_target(
+        library_id="local-library",
+        workbench_root_dir=str(workbench_root),
+        subtitle_dir=str(workbench_subtitles),
+        target_folder_path=str(target_folder),
+    )
+
+    assert result == str(subtitle_target)
+    assert not (subtitle_target / "old.vtt").exists()
+    assert (subtitle_target / "new.vtt").read_text(encoding="utf-8") == "new subtitle"
+    assert audio.read_bytes() == b"original audio bytes"
+    service._notify_index_after_subtitle_publish.assert_called_once_with(library, str(subtitle_target))
+
+
+@pytest.mark.asyncio
+async def test_publish_workbench_flat_writes_each_file_without_directory_replace(tmp_path, monkeypatch):
+    service, library = _make_local_publish_service()
+    target_folder = tmp_path / "RJ0002"
+    target_folder.mkdir()
+    audio = target_folder / "track01.flac"
+    audio.write_bytes(b"original audio bytes")
+    unrelated_subtitle = target_folder / "unrelated.vtt"
+    unrelated_subtitle.write_text("keep me", encoding="utf-8")
+    workbench_root = tmp_path / "workbench"
+    workbench_subtitles = workbench_root / "subtitles"
+    workbench_subtitles.mkdir(parents=True)
+    (workbench_subtitles / "track01.vtt").write_text("new subtitle", encoding="utf-8")
+
+    def fail_directory_replace(*_args, **_kwargs):
+        raise AssertionError("flat publish must not replace or copy a directory tree")
+
+    monkeypatch.setattr(linked_subtitle_module.os, "replace", fail_directory_replace)
+    monkeypatch.setattr(linked_subtitle_module.shutil, "copytree", fail_directory_replace)
+    report = {}
+
+    result = await service._publish_workbench_to_target(
+        library_id="local-library",
+        workbench_root_dir=str(workbench_root),
+        subtitle_dir=str(workbench_subtitles),
+        target_folder_path=str(target_folder),
+        publish_mode="flat",
+        publish_report=report,
+    )
+
+    assert result == str(target_folder)
+    assert (target_folder / "track01.vtt").read_text(encoding="utf-8") == "new subtitle"
+    assert audio.read_bytes() == b"original audio bytes"
+    assert unrelated_subtitle.read_text(encoding="utf-8") == "keep me"
+    assert [item["relative_path"] for item in report["published_files"]] == ["track01.vtt"]
+    assert report["skipped_files"] == []
+    assert report["write_errors"] == []
+    service._notify_index_after_subtitle_publish.assert_called_once_with(library, str(target_folder))
+
+
+@pytest.mark.asyncio
+async def test_finalize_manual_match_flat_skips_conflicts_and_checks_only_published_subtitles(tmp_path):
+    service, library = _make_local_publish_service()
+    target_folder = tmp_path / "RJ0003"
+    target_folder.mkdir()
+    audio = target_folder / "track01.flac"
+    audio.write_bytes(b"original audio bytes")
+    (target_folder / "track01.vtt").write_text("existing subtitle", encoding="utf-8")
+    (target_folder / "unrelated.vtt").write_text("unrelated old subtitle", encoding="utf-8")
+    workbench_root = tmp_path / "workbench"
+    workbench_subtitles = workbench_root / "subtitles"
+    workbench_subtitles.mkdir(parents=True)
+    (workbench_subtitles / "track01.vtt").write_text("must not overwrite", encoding="utf-8")
+    (workbench_subtitles / "track02.vtt").write_text("published subtitle", encoding="utf-8")
+    task = SimpleNamespace(
+        task_metadata={
+            "source_mode": "subtitle_folder_import",
+            "library_id": "local-library",
+            "folder_path": str(target_folder),
+            "subtitle_dir": str(workbench_subtitles),
+            "linked_workbench_root_dir": str(workbench_root),
+            "publish_mode": "flat",
+        },
+        current_step="",
+        progress=0,
+        completed_at=None,
+    )
+
+    result = await service.finalize_manual_match_task(task)
+
+    assert result["applied"] is True
+    assert result["partial"] is True
+    assert result["source_file_count"] == 2
+    assert result["expected_file_count"] == 1
+    assert result["final_file_count"] == 1
+    assert [item["relative_path"] for item in result["published_files"]] == ["track02.vtt"]
+    assert result["write_errors"] == []
+    assert len(result["skipped_files"]) == 1
+    assert result["skipped_files"][0]["output_name"] == "track01.vtt"
+    assert result["skipped_files"][0]["reason"] == "target_exists"
+    assert (target_folder / "track01.vtt").read_text(encoding="utf-8") == "existing subtitle"
+    assert (target_folder / "track02.vtt").read_text(encoding="utf-8") == "published subtitle"
+    assert audio.read_bytes() == b"original audio bytes"
+    assert task.task_metadata["downloaded_count"] == 1
+    assert task.task_metadata["written_files"] == [{
+        "subtitle_name": "track02.vtt",
+        "output_name": "track02.vtt",
+        "match_type": "manual_match_applied",
+        "match_score": 0,
+    }]
+    assert task.task_metadata["skipped_files"] == result["skipped_files"]
+    service._notify_index_after_subtitle_publish.assert_called_once_with(library, str(target_folder))
+
+
+@pytest.mark.asyncio
+async def test_publish_workbench_flat_synology_uploads_files_without_replacing_root(tmp_path):
+    service = object.__new__(LinkedSubtitleImportService)
+    library = SimpleNamespace(
+        id="synology-library",
+        type="synology_filestation",
+        synology=SimpleNamespace(host="nas"),
+    )
+    client = SimpleNamespace()
+    replace_remote = AsyncMock(side_effect=AssertionError("must not replace remote root"))
+    service.library_manager = SimpleNamespace(
+        get_library_definition=lambda _library_id: library,
+        get_cached_synology_client=lambda _config: client,
+        _ensure_remote_directory=AsyncMock(),
+        _remote_path_exists=AsyncMock(side_effect=[True, False]),
+        _upload_directory_to_synology=AsyncMock(),
+        replace_remote_directory_with_local=replace_remote,
+    )
+    service.subtitle_service = SimpleNamespace(SUBTITLE_EXTENSIONS={".vtt"})
+    service._cleanup_empty_workbench_shell = Mock()
+    service._notify_index_after_subtitle_publish = Mock()
+    service.invalidate_target_folder_summary_cache = Mock()
+    workbench_root = tmp_path / "workbench"
+    workbench_subtitles = workbench_root / "subtitles"
+    workbench_subtitles.mkdir(parents=True)
+    (workbench_subtitles / "track01.vtt").write_text("existing", encoding="utf-8")
+    (workbench_subtitles / "track02.vtt").write_text("new", encoding="utf-8")
+    report = {}
+
+    result = await service._publish_workbench_to_target(
+        library_id="synology-library",
+        workbench_root_dir=str(workbench_root),
+        subtitle_dir=str(workbench_subtitles),
+        target_folder_path="/volume1/works/RJ0004",
+        publish_mode="flat",
+        publish_report=report,
+    )
+
+    assert result == "/volume1/works/RJ0004"
+    replace_remote.assert_not_awaited()
+    service.library_manager._upload_directory_to_synology.assert_awaited_once_with(
+        client,
+        str(workbench_subtitles / "track02.vtt"),
+        "/volume1/works/RJ0004",
+    )
+    assert [item["relative_path"] for item in report["published_files"]] == ["track02.vtt"]
+    assert [item["output_name"] for item in report["skipped_files"]] == ["track01.vtt"]
+    assert report["write_errors"] == []
+    service._notify_index_after_subtitle_publish.assert_called_once_with(
+        library,
+        "/volume1/works/RJ0004",
+    )
+
+
 def test_classifier_skips_original_duplicate_when_translation_should_supply_subtitles():
     classifier = SmartClassifier()
     task = SimpleNamespace(task_metadata={
@@ -1792,3 +1981,176 @@ async def test_target_folder_summary_inflight_result_is_not_cached_after_invalid
     assert calls == 2
     assert refreshed["existing_subtitle_count"] == 2
     assert len(redis_service.set_calls) == 1
+
+# ─── manual-complete 入口的 publish_mode 透传（UI 平铺开关的后端闭环） ──────────
+
+
+class _ManualCompleteFakeEngine:
+    """最小 task engine 替身：只提供路由用到的三个方法。"""
+
+    def __init__(self, task):
+        self._task = task
+        self.removed = []
+        self.persisted = []
+
+    def get_task(self, task_id):
+        return self._task
+
+    def remove_task(self, task_id):
+        self.removed.append(task_id)
+
+    def persist_task_snapshot(self, task):
+        self.persisted.append(task)
+
+
+def _make_manual_complete_harness(monkeypatch, task_metadata=None):
+    """把 manual-complete 路由的外部依赖替换成最小替身，返回 (routes, task, captured)。"""
+    from app.api import routes as routes_module
+    import app.core.activity_log_service as activity_log_module
+    import app.core.linked_subtitle_import_service as linked_module
+    import app.core.task_engine as task_engine_module
+
+    task = SimpleNamespace(
+        id="task-publish-mode",
+        type=task_engine_module.TaskType.RJ_SUBTITLE_FETCH,
+        task_metadata=dict(task_metadata or {"rjcode": "RJ00000001"}),
+        progress=0,
+        status=None,
+        completed_at=None,
+        current_step="",
+        source_path="",
+    )
+    captured = {}
+
+    class _FakeLinkedService:
+        async def finalize_manual_match_task(self, task_obj, *, expected_min_files=1):
+            # 关键断言点：finalize 被调用时 metadata 里必须已经有 publish_mode
+            captured["publish_mode_at_finalize"] = dict(task_obj.task_metadata or {}).get("publish_mode")
+            captured["expected_min_files"] = expected_min_files
+            return {"applied": False, "reason": "not_linked_subtitle_task"}
+
+    engine = _ManualCompleteFakeEngine(task)
+    monkeypatch.setattr(task_engine_module, "get_task_engine", lambda: engine)
+    monkeypatch.setattr(linked_module, "get_linked_subtitle_import_service", lambda: _FakeLinkedService())
+    monkeypatch.setattr(activity_log_module, "log_subtitle_pair_complete", lambda *a, **k: None)
+    monkeypatch.setattr(activity_log_module, "log_subtitle_import_action", lambda *a, **k: None)
+    return routes_module, task, captured, engine
+
+
+@pytest.mark.asyncio
+async def test_manual_complete_flat_publish_mode_is_written_before_finalize(monkeypatch):
+    routes_module, task, captured, _engine = _make_manual_complete_harness(monkeypatch)
+    request = routes_module.RJSubtitleManualCompleteRequest(applied_pairs=2, publish_mode="flat")
+
+    result = await routes_module.rj_subtitle_manual_complete(task.id, request, db=Mock())
+
+    assert result["success"] is True
+    # 顺序契约：finalize 读到的一定是本次请求写入的值
+    assert captured["publish_mode_at_finalize"] == "flat"
+    assert task.task_metadata["publish_mode"] == "flat"
+    assert task.task_metadata["manual_match_completed"] is True
+
+
+@pytest.mark.asyncio
+async def test_manual_complete_defaults_to_subdir_when_publish_mode_absent(monkeypatch):
+    routes_module, task, captured, _engine = _make_manual_complete_harness(monkeypatch)
+    request = routes_module.RJSubtitleManualCompleteRequest(applied_pairs=1)
+
+    await routes_module.rj_subtitle_manual_complete(task.id, request, db=Mock())
+
+    assert request.publish_mode == "subdir"
+    assert captured["publish_mode_at_finalize"] == "subdir"
+    assert task.task_metadata["publish_mode"] == "subdir"
+
+
+@pytest.mark.asyncio
+async def test_manual_complete_normalizes_uppercase_publish_mode(monkeypatch):
+    routes_module, task, captured, _engine = _make_manual_complete_harness(monkeypatch)
+    request = routes_module.RJSubtitleManualCompleteRequest(publish_mode="  FLAT  ")
+
+    await routes_module.rj_subtitle_manual_complete(task.id, request, db=Mock())
+
+    assert captured["publish_mode_at_finalize"] == "flat"
+    assert task.task_metadata["publish_mode"] == "flat"
+
+
+def test_manual_complete_request_rejects_unknown_publish_mode():
+    from pydantic import ValidationError
+
+    from app.api import routes as routes_module
+
+    with pytest.raises(ValidationError) as excinfo:
+        routes_module.RJSubtitleManualCompleteRequest(publish_mode="copy_whole_folder")
+    assert "publish_mode" in str(excinfo.value)
+    assert "subdir" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_manual_complete_route_guard_returns_400_for_invalid_publish_mode(monkeypatch):
+    """绕过 pydantic 校验时，路由仍有 HTTP 400 兜底，绝不静默降级。"""
+    from fastapi import HTTPException
+
+    routes_module, task, captured, _engine = _make_manual_complete_harness(monkeypatch)
+    request = routes_module.RJSubtitleManualCompleteRequest.model_construct(
+        applied_pairs=1,
+        deleted_subtitles=0,
+        naming_strategy="audio",
+        publish_mode="oops",
+        pair_changes=[],
+        folder_path="",
+        library_id=None,
+        rjcode="",
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        await routes_module.rj_subtitle_manual_complete(task.id, request, db=Mock())
+
+    assert excinfo.value.status_code == 400
+    assert "publish_mode" in str(excinfo.value.detail)
+    assert "publish_mode_at_finalize" not in captured  # finalize 不得被调用
+
+
+@pytest.mark.asyncio
+async def test_finalize_consumes_publish_mode_written_by_manual_complete(monkeypatch, tmp_path):
+    """端到端串接：路由写入的 metadata → finalize 真的按 flat 落盘且不动音频。"""
+    routes_module, task, _captured, _engine = _make_manual_complete_harness(monkeypatch)
+
+    service, library = _make_local_publish_service()
+    target_folder = tmp_path / "RJ0009"
+    target_folder.mkdir()
+    audio = target_folder / "track01.flac"
+    audio.write_bytes(b"original audio bytes")
+    workbench_root = tmp_path / "workbench"
+    workbench_subtitles = workbench_root / "subtitles"
+    workbench_subtitles.mkdir(parents=True)
+    (workbench_subtitles / "track01.vtt").write_text("flat subtitle", encoding="utf-8")
+
+    task.task_metadata.update({
+        "source_mode": "subtitle_folder_import",
+        "library_id": "local-library",
+        "folder_path": str(target_folder),
+        "target_folder_path": str(target_folder),
+        "subtitle_dir": str(workbench_subtitles),
+        "linked_workbench_root_dir": str(workbench_root),
+    })
+    request = routes_module.RJSubtitleManualCompleteRequest(applied_pairs=1, publish_mode="flat")
+
+    # 只替换服务实例，拿到路由写入后的 metadata 再跑真实 finalize
+    import app.core.linked_subtitle_import_service as linked_module
+    real_finalize = LinkedSubtitleImportService.finalize_manual_match_task
+    calls = []
+
+    class _RecordingService:
+        async def finalize_manual_match_task(self, task_obj, *, expected_min_files=1):
+            calls.append(dict(task_obj.task_metadata or {}))
+            return await real_finalize(service, task_obj, expected_min_files=expected_min_files)
+
+    monkeypatch.setattr(linked_module, "get_linked_subtitle_import_service", lambda: _RecordingService())
+
+    await routes_module.rj_subtitle_manual_complete(task.id, request, db=Mock())
+
+    assert calls and calls[0]["publish_mode"] == "flat"
+    # 平铺语义：字幕落到作品根目录，音频原封不动
+    assert (target_folder / "track01.vtt").read_text(encoding="utf-8") == "flat subtitle"
+    assert not (target_folder / "subtitles").exists()
+    assert audio.read_bytes() == b"original audio bytes"

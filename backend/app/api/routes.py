@@ -9,7 +9,7 @@ from starlette.responses import FileResponse as StarletteFileResponse
 from starlette.staticfiles import NotModifiedResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, case, desc, func, or_, text
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
 import asyncio
@@ -17654,10 +17654,21 @@ class RJSubtitleManualCompleteRequest(BaseModel):
     applied_pairs: int = 0
     deleted_subtitles: int = 0
     naming_strategy: str = "audio"
+    # 字幕发布目标目录模式：subdir=作品目录下 subtitles 子文件夹（默认，兼容旧行为）；
+    # flat=平铺到音频根目录（逐文件写入，绝不替换整个作品目录，避免删掉音频）。
+    publish_mode: str = "subdir"
     pair_changes: List[dict] = []
     folder_path: str = ""
     library_id: Optional[str] = None
     rjcode: str = ""
+
+    @field_validator("publish_mode")
+    @classmethod
+    def _validate_publish_mode(cls, value):
+        normalized = str(value if value is not None else "subdir").strip().lower()
+        if normalized not in {"subdir", "flat"}:
+            raise ValueError("publish_mode 仅支持 subdir 或 flat")
+        return normalized
 
 
 class RJSubtitleRerunRequest(BaseModel):
@@ -18574,13 +18585,19 @@ async def rj_subtitle_manual_complete(
                 "fallback_logged": True,
             }
 
+        # finalize_manual_match_task 从 task_metadata 读取 publish_mode，所以必须在调用前写入。
+        task.task_metadata = task.task_metadata or {}
+        publish_mode = str(request.publish_mode or "subdir").strip().lower()
+        if publish_mode not in {"subdir", "flat"}:
+            raise HTTPException(status_code=400, detail="publish_mode 仅支持 subdir 或 flat")
+        task.task_metadata["publish_mode"] = publish_mode
+
         naming_strategy = str(request.naming_strategy or task.task_metadata.get("naming_strategy") or "audio").lower()
         linked_finalize_result = await get_linked_subtitle_import_service().finalize_manual_match_task(
             task,
             expected_min_files=1,
         )
 
-        task.task_metadata = task.task_metadata or {}
         task.task_metadata["awaiting_manual_match"] = False
         task.task_metadata["manual_match_completed"] = True
         task.task_metadata["manual_match_completed_at"] = datetime.now().isoformat()
@@ -18678,6 +18695,7 @@ async def rj_subtitle_manual_complete(
                     "folder_path": str(task.task_metadata.get("folder_path") or task.source_path or "").strip() or None,
                     "library_id": str(task.task_metadata.get("library_id") or "").strip() or None,
                     "naming_strategy": naming_strategy,
+                    "publish_mode": publish_mode,
                 },
                 source_path=str(task.task_metadata.get("folder_path") or task.source_path or "").strip() or None,
             )

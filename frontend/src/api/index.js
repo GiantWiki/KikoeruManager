@@ -2437,6 +2437,8 @@ export const rjSubtitleApi = {
       applied_pairs: payload.appliedPairs ?? 0,
       deleted_subtitles: payload.deletedSubtitles ?? 0,
       naming_strategy: payload.namingStrategy || 'audio',
+      // 字幕发布目标：subdir=作品 subtitles 子文件夹（默认）；flat=平铺到音频根目录。
+      publish_mode: payload.publishMode || payload.publish_mode || 'subdir',
       pair_changes: payload.pairChanges || [],
       folder_path: payload.folderPath || '',
       library_id: payload.libraryId || '',

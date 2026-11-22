@@ -1149,15 +1149,29 @@ class LinkedSubtitleImportService:
         workbench_root_dir: str,
         subtitle_dir: str,
         target_folder_path: str,
+        publish_mode: str = "subdir",
+        publish_report: Optional[Dict[str, Any]] = None,
     ) -> str:
         library = self.library_manager.get_library_definition(library_id)
         normalized_target_folder = str(target_folder_path or "").strip()
         if not normalized_target_folder:
             raise ValueError("缺少目标目录，无法应用字幕补配结果")
+        normalized_publish_mode = str(publish_mode or "subdir").strip().lower()
+        if normalized_publish_mode not in {"subdir", "flat"}:
+            raise ValueError(f"不支持的字幕发布模式: {normalized_publish_mode}")
 
         workbench_subtitle_dir = os.path.abspath(subtitle_dir)
         if not os.path.isdir(workbench_subtitle_dir):
             raise FileNotFoundError(f"字幕工作台目录不存在: {workbench_subtitle_dir}")
+        if normalized_publish_mode == "flat":
+            return await self._publish_workbench_flat_to_target(
+                library=library,
+                library_id=library_id,
+                workbench_root_dir=workbench_root_dir,
+                workbench_subtitle_dir=workbench_subtitle_dir,
+                target_folder_path=normalized_target_folder,
+                publish_report=publish_report,
+            )
 
         if library.type == "synology_filestation":
             if not library.synology:
@@ -1212,14 +1226,140 @@ class LinkedSubtitleImportService:
         self.invalidate_target_folder_summary_cache(library_id)
         return target_subtitle_dir
 
+    async def _publish_workbench_flat_to_target(
+        self,
+        *,
+        library: Any,
+        library_id: str,
+        workbench_root_dir: str,
+        workbench_subtitle_dir: str,
+        target_folder_path: str,
+        publish_report: Optional[Dict[str, Any]],
+    ) -> str:
+        """逐文件平铺发布；任何分支都不得替换作品根目录。"""
+        report = publish_report if publish_report is not None else {}
+        report.update({
+            "publish_mode": "flat",
+            "published_files": [],
+            "skipped_files": [],
+            "write_errors": [],
+        })
+        source_items = self._scan_source_subtitles(
+            workbench_subtitle_dir,
+            source_root=workbench_subtitle_dir,
+        )
+
+        if library.type == "synology_filestation":
+            if not library.synology:
+                raise RuntimeError(f"远程库存 {library_id} 缺少群晖连接配置")
+            target_subtitle_dir = target_folder_path.rstrip("/")
+            client = self.library_manager.get_cached_synology_client(library.synology)
+            await self.library_manager._ensure_remote_directory(client, target_subtitle_dir)
+            for item in source_items:
+                output_name = os.path.basename(str(item.get("relative_path") or item.get("name") or ""))
+                if not output_name:
+                    continue
+                target_file_path = f"{target_subtitle_dir}/{output_name}"
+                source_path = str(item.get("path") or "")
+                if await self.library_manager._remote_path_exists(client, target_file_path):
+                    report["skipped_files"].append({
+                        "subtitle_name": item.get("source_name") or item.get("name") or output_name,
+                        "output_name": output_name,
+                        "path": target_file_path,
+                        "reason": "target_exists",
+                    })
+                    continue
+                try:
+                    # 每次只上传一个字幕；底层 overwrite=False，禁止覆盖既有文件。
+                    await self.library_manager._upload_directory_to_synology(
+                        client,
+                        source_path,
+                        target_subtitle_dir,
+                    )
+                except Exception as exc:
+                    report["write_errors"].append({
+                        "subtitle_name": item.get("source_name") or item.get("name") or output_name,
+                        "output_name": output_name,
+                        "path": target_file_path,
+                        "error": str(exc),
+                    })
+                    continue
+                report["published_files"].append({
+                    "name": output_name,
+                    "relative_path": output_name,
+                    "path": target_file_path,
+                    "source_name": item.get("source_name") or item.get("name") or output_name,
+                })
+        else:
+            target_subtitle_dir = os.path.abspath(target_folder_path)
+            self._publish_flat_local_files(source_items, target_subtitle_dir, report)
+
+        try:
+            await asyncio.to_thread(shutil.rmtree, workbench_root_dir, True)
+            self._cleanup_empty_workbench_shell(workbench_root_dir)
+        except Exception:
+            logger.warning("[字幕补配] 清理本地工作台目录失败: %s", workbench_root_dir, exc_info=True)
+        # 平铺字幕位于作品根目录，索引通知不能只扫 subtitles。
+        self._notify_index_after_subtitle_publish(library, target_subtitle_dir)
+        self.invalidate_target_folder_summary_cache(library_id)
+        return target_subtitle_dir
+
+    def _publish_flat_local_files(
+        self,
+        source_items: List[Dict[str, Any]],
+        target_folder: str,
+        report: Dict[str, Any],
+    ) -> None:
+        os.makedirs(target_folder, exist_ok=True)
+        for item in source_items:
+            output_name = os.path.basename(str(item.get("relative_path") or item.get("name") or ""))
+            if not output_name:
+                continue
+            source_path = str(item.get("path") or "")
+            target_file_path = os.path.join(target_folder, output_name)
+            created_target = False
+            try:
+                # Exclusive creation prevents overwriting even if a concurrent writer wins the race.
+                with open(source_path, "rb") as source_file, open(target_file_path, "xb") as target_file:
+                    created_target = True
+                    shutil.copyfileobj(source_file, target_file)
+                shutil.copystat(source_path, target_file_path)
+            except FileExistsError:
+                report["skipped_files"].append({
+                    "subtitle_name": item.get("source_name") or item.get("name") or output_name,
+                    "output_name": output_name,
+                    "path": target_file_path,
+                    "reason": "target_exists",
+                })
+                continue
+            except Exception as exc:
+                if created_target:
+                    try:
+                        os.remove(target_file_path)
+                    except OSError:
+                        logger.warning("[字幕补配] 清理平铺发布失败文件失败: %s", target_file_path, exc_info=True)
+                report["write_errors"].append({
+                    "subtitle_name": item.get("source_name") or item.get("name") or output_name,
+                    "output_name": output_name,
+                    "path": target_file_path,
+                    "error": str(exc),
+                })
+                continue
+            report["published_files"].append({
+                "name": output_name,
+                "relative_path": output_name,
+                "path": target_file_path,
+                "source_name": item.get("source_name") or item.get("name") or output_name,
+            })
+
     def _notify_index_after_subtitle_publish(
         self,
         library: Any,
         subtitle_directory_absolute_path: str,
     ) -> None:
-        """字幕落盘后只重扫 subtitles 子目录。
+        """字幕落盘后重扫实际发布目录；默认是 subtitles，平铺时是作品根目录。
 
-        I/O 优化背景：原本是「delete RJ 整个子树 + upsert RJ 整个子树」，那会
+        默认子目录模式的 I/O 优化背景：原本是「delete RJ 整个子树 + upsert RJ 整个子树」，那会
         重扫 RJ 下 100+ 个音频文件（实际上音频根本没变），而且中间窗口期里
         整个 RJ 在索引里短暂消失，影响 RJ 号搜索。改成只动 subtitles 子目录：
         - delete `{RJ}/subtitles` 子树清旧字幕条目
@@ -1254,6 +1394,7 @@ class LinkedSubtitleImportService:
         library_id: str,
         subtitle_dir: str,
         expected_count: int,
+        expected_relative_paths: Optional[List[str]] = None,
         timeout_seconds: float = 120.0,
         poll_interval_seconds: float = 3.0,
     ) -> List[Dict[str, Any]]:
@@ -1268,6 +1409,25 @@ class LinkedSubtitleImportService:
 
         deadline = datetime.now().timestamp() + timeout_seconds
         minimum_count = int(expected_count or 0)
+        expected_paths = (
+            {
+                str(path or "").strip().replace("\\", "/")
+                for path in expected_relative_paths
+                if str(path or "").strip()
+            }
+            if expected_relative_paths is not None
+            else None
+        )
+
+        def select_expected_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if expected_paths is None:
+                return items
+            return [
+                item for item in items
+                if str(item.get("relative_path") or item.get("name") or "").strip().replace("\\", "/")
+                in expected_paths
+            ]
+
         last_error: Optional[Exception] = None
         last_items: List[Dict[str, Any]] = []
 
@@ -1280,6 +1440,7 @@ class LinkedSubtitleImportService:
                 )
             except Exception as exc:
                 raise RuntimeError(f"目标字幕目录校验失败: {exc}") from exc
+            items = select_expected_items(items)
             if len(items) >= minimum_count:
                 return items
             raise RuntimeError(
@@ -1289,14 +1450,18 @@ class LinkedSubtitleImportService:
         if minimum_count == 0:
             try:
                 contents = await self.library_manager.folder_contents(library_id, normalized_dir, prefer_index=False)
-                return [item for item in (contents.get("items") or []) if not item.get("is_directory")]
+                return select_expected_items([
+                    item for item in (contents.get("items") or []) if not item.get("is_directory")
+                ])
             except Exception:
                 return []
 
         while datetime.now().timestamp() <= deadline:
             try:
                 contents = await self.library_manager.folder_contents(library_id, normalized_dir, prefer_index=False)
-                items = [item for item in (contents.get("items") or []) if not item.get("is_directory")]
+                items = select_expected_items([
+                    item for item in (contents.get("items") or []) if not item.get("is_directory")
+                ])
                 last_items = items
                 if len(items) >= minimum_count:
                     return items
@@ -1319,6 +1484,9 @@ class LinkedSubtitleImportService:
 
     async def finalize_manual_match_task(self, task: Task, *, expected_min_files: int = 1) -> Dict[str, Any]:
         metadata = dict(task.task_metadata or {})
+        publish_mode = str(metadata.get("publish_mode") or "subdir").strip().lower()
+        if publish_mode not in {"subdir", "flat"}:
+            raise ValueError(f"不支持的字幕发布模式: {publish_mode}")
         source_mode = str(metadata.get("source_mode") or "").strip().lower()
         if source_mode not in {"linked_translation_archive_import", "subtitle_folder_import"}:
             return {"applied": False, "reason": "not_linked_subtitle_task"}
@@ -1336,21 +1504,39 @@ class LinkedSubtitleImportService:
 
         expected_file_count = self._count_local_subtitle_files(subtitle_dir)
         if expected_file_count <= 0:
+            target_description = "作品根目录" if publish_mode == "flat" else "目标 subtitles 目录"
             raise ValueError(
-                "字幕补配工作台可发布字幕数量异常，已阻止覆盖目标 subtitles 目录: "
+                f"字幕补配工作台可发布字幕数量异常，已阻止覆盖{target_description}: "
                 f"expected>=1 actual={expected_file_count}"
             )
-        final_subtitle_dir = await self._publish_workbench_to_target(
-            library_id=library_id,
-            workbench_root_dir=workbench_root_dir,
-            subtitle_dir=subtitle_dir,
-            target_folder_path=target_folder_path,
-        )
-        final_items = await self._wait_for_published_subtitles(
-            library_id=library_id,
-            subtitle_dir=final_subtitle_dir,
-            expected_count=expected_file_count,
-        )
+        source_file_count = expected_file_count
+        publish_report: Dict[str, Any] = {}
+        publish_kwargs: Dict[str, Any] = {
+            "library_id": library_id,
+            "workbench_root_dir": workbench_root_dir,
+            "subtitle_dir": subtitle_dir,
+            "target_folder_path": target_folder_path,
+        }
+        if publish_mode == "flat":
+            publish_kwargs.update({
+                "publish_mode": "flat",
+                "publish_report": publish_report,
+            })
+        final_subtitle_dir = await self._publish_workbench_to_target(**publish_kwargs)
+        published_files = list(publish_report.get("published_files") or [])
+        if publish_mode == "flat":
+            expected_file_count = len(published_files)
+        wait_kwargs: Dict[str, Any] = {
+            "library_id": library_id,
+            "subtitle_dir": final_subtitle_dir,
+            "expected_count": expected_file_count,
+        }
+        if publish_mode == "flat":
+            wait_kwargs["expected_relative_paths"] = [
+                str(item.get("relative_path") or item.get("name") or "")
+                for item in published_files
+            ]
+        final_items = await self._wait_for_published_subtitles(**wait_kwargs)
         metadata.update({
             "subtitle_dir": final_subtitle_dir,
             "subtitle_library_id": library_id,
@@ -1370,16 +1556,34 @@ class LinkedSubtitleImportService:
             ],
             "downloaded_count": len(final_items),
         })
+        if publish_mode == "flat":
+            metadata.update({
+                "publish_mode": "flat",
+                "source_file_count": source_file_count,
+                "published_files": published_files,
+                "skipped_files": list(publish_report.get("skipped_files") or []),
+                "write_errors": list(publish_report.get("write_errors") or []),
+            })
         task.task_metadata = metadata
         task.current_step = "字幕补配已应用到目标目录"
         task.progress = 100
         task.completed_at = datetime.now()
-        return {
+        result = {
             "applied": True,
             "final_subtitle_dir": final_subtitle_dir,
             "final_file_count": len(final_items),
             "expected_file_count": expected_file_count,
         }
+        if publish_mode == "flat":
+            result.update({
+                "publish_mode": "flat",
+                "source_file_count": source_file_count,
+                "published_files": published_files,
+                "skipped_files": list(publish_report.get("skipped_files") or []),
+                "write_errors": list(publish_report.get("write_errors") or []),
+                "partial": bool(publish_report.get("skipped_files") or publish_report.get("write_errors")),
+            })
+        return result
 
     def _refresh_preview_execution_state(self, preview: Dict[str, Any]) -> Dict[str, Any]:
         target_rjcode = str(preview.get("target_rjcode") or "").strip()
@@ -1966,6 +2170,14 @@ class LinkedSubtitleImportService:
                         break
             except (FileNotFoundError, PermissionError, OSError):
                 existing_subtitle_count = 0
+
+        # 平铺发布模式会把字幕直接写到作品根目录，根目录字幕同样算「已有字幕」，
+        # 否则平铺后 existing_subtitle_count 恒为 0、ready_for_import 误为 True。
+        # 仅统计根目录一层（不递归），只认 SUBTITLE_EXTENSIONS；沿用 >1 的快速截断语义。
+        if existing_subtitle_count <= 1:
+            root_subtitle_count = self.subtitle_service._count_root_level_subtitles(folder)
+            if root_subtitle_count > 0:
+                existing_subtitle_count = 2 if existing_subtitle_count + root_subtitle_count > 1 else 1
 
         return audio_count, existing_subtitle_count
 

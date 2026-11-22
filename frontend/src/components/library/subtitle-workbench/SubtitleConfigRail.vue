@@ -408,6 +408,62 @@
           </div>
         </section>
 
+        <!-- 命名与存放：反命名复用 namingStrategy，平铺复用 publishMode；都不引入第二套状态 -->
+        <section class="subtitle-settings-block group/card">
+          <div class="flex items-center gap-3">
+            <span class="header-badge header-badge-naming">
+              <ArrowRightLeft class="h-[16px] w-[16px] transition-transform duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] group-hover/card:scale-110 group-hover/card:rotate-[8deg]" :stroke-width="2.4" />
+            </span>
+            <div class="min-w-0">
+              <div class="subtitle-block-title">命名与存放</div>
+              <div class="subtitle-block-tip">决定改名方向，以及字幕最终落进哪个目录。</div>
+            </div>
+          </div>
+
+          <div class="subtitle-filter-compact-panel">
+            <div class="subtitle-filter-compact-row">
+              <div class="subtitle-setting-main min-w-0">
+                <div class="subtitle-option-title">反命名</div>
+                <div class="subtitle-card-tip">当前：{{ inverseNamingEnabled ? '音频改名为字幕名' : '字幕改名为音频名（默认）' }}</div>
+              </div>
+              <button
+                type="button"
+                class="subtitle-switch tone-naming"
+                :class="{ checked: inverseNamingEnabled }"
+                role="switch"
+                :aria-checked="inverseNamingEnabled"
+                aria-label="反命名"
+                :title="inverseNamingEnabled ? '反命名已开启：音频文件改名为字幕名' : '反命名已关闭：字幕文件改名为音频名'"
+                @click="ctx.setSubtitleOption('namingStrategy', inverseNamingEnabled ? 'audio' : 'subtitle')"
+              >
+                <span class="subtitle-switch-knob"></span>
+              </button>
+            </div>
+
+            <div class="subtitle-filter-compact-row subtitle-filter-toggle-row">
+              <div class="subtitle-setting-main min-w-0">
+                <div class="subtitle-option-title">平铺到音频根目录</div>
+                <div class="subtitle-card-tip">当前：{{ flatPublishEnabled ? '字幕与音频同目录' : '字幕放 subtitles 子文件夹（默认）' }}</div>
+              </div>
+              <button
+                type="button"
+                class="subtitle-switch tone-publish"
+                :class="{ checked: flatPublishEnabled }"
+                role="switch"
+                :aria-checked="flatPublishEnabled"
+                aria-label="平铺到音频根目录"
+                :title="flatPublishEnabled ? '平铺已开启：字幕直接写入音频根目录，不会改动或删除音频' : '平铺已关闭：字幕写入作品目录下的 subtitles 子文件夹'"
+                @click="ctx.setSubtitleOption('publishMode', flatPublishEnabled ? 'subdir' : 'flat')"
+              >
+                <span class="subtitle-switch-knob"></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="subtitle-naming-tip">开 = 音频跟随字幕名；关 = 字幕跟随音频名</div>
+          <div class="subtitle-naming-tip">平铺 = 字幕直接写进音频所在目录，不会改动或删除音频文件。</div>
+        </section>
+
         <!-- AI 配对策略 -->
         <section class="subtitle-settings-block group/card">
           <div class="flex items-center gap-3">
@@ -683,6 +739,17 @@ const aiModeOptions = [
   { value: 'ai_assist', label: 'AI 草稿', icon: WandSparkles, color: 'text-violet-600', tone: 'tone-ai-assist' }
 ]
 
+// 反命名开关复用既有的 namingStrategy：'subtitle' = 音频跟随字幕名（反命名），'audio' = 现状（字幕跟随音频名）。
+// 不引入第二套状态，读写都走 ctx.subtitleOptions.namingStrategy / ctx.setSubtitleOption。
+// 平铺开关复用 publishMode：'flat' = 字幕写入音频根目录（逐文件，不动音频），'subdir' = 作品目录下 subtitles 子文件夹。
+const flatPublishEnabled = computed(() => (
+  String(props.ctx?.subtitleOptions?.publishMode || '').trim().toLowerCase() === 'flat'
+))
+
+const inverseNamingEnabled = computed(() => (
+  String(props.ctx?.subtitleOptions?.namingStrategy || '').trim().toLowerCase() === 'subtitle'
+))
+
 const resolvedAiMatchMode = computed(() => {
   const mode = String(props.ctx?.subtitleOptions?.aiMatchMode || '').trim().toLowerCase()
   return aiModeOptions.some(option => option.value === mode) ? mode : 'rule_ai_auto'
@@ -840,6 +907,22 @@ function removeActiveSubtitleFilterRule() {
 .subtitle-switch.tone-skip {
   --switch-accent: #059669;
   --switch-accent-dark: #047857;
+}
+
+.subtitle-naming-tip {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #64748b;
+}
+
+.subtitle-switch.tone-publish {
+  --switch-accent: #0d9488;
+  --switch-accent-dark: #0f766e;
+}
+
+.subtitle-switch.tone-naming {
+  --switch-accent: #7c3aed;
+  --switch-accent-dark: #6d28d9;
 }
 
 .subtitle-switch.tone-filter {
@@ -1966,6 +2049,12 @@ function removeActiveSubtitleFilterRule() {
   --badge-accent-border: rgba(217, 119, 6, 0.34);
 }
 
+.header-badge-naming {
+  --badge-accent: #7c3aed;
+  --badge-accent-soft: rgba(139, 92, 246, 0.14);
+  --badge-accent-border: rgba(124, 58, 237, 0.32);
+}
+
 .header-badge-display {
   --badge-accent: #7c3aed;
   --badge-accent-soft: rgba(139, 92, 246, 0.15);
@@ -2353,6 +2442,7 @@ function removeActiveSubtitleFilterRule() {
 
 :global(html.kikoerumanager-dark) .subtitle-block-tip,
 :global(html.kikoerumanager-dark) .subtitle-card-tip,
+:global(html.kikoerumanager-dark) .subtitle-naming-tip,
 :global(html.kikoerumanager-dark) .subtitle-filter-summary-pattern,
 :global(html.kikoerumanager-dark) .subtitle-filter-field > span {
   color: rgba(214, 214, 220, 0.66) !important;
@@ -2637,6 +2727,7 @@ function removeActiveSubtitleFilterRule() {
 
 :global(html.kikoerumanager-dark .subtitle-config-card .subtitle-block-tip),
 :global(html.kikoerumanager-dark .subtitle-config-card .subtitle-card-tip),
+:global(html.kikoerumanager-dark .subtitle-config-card .subtitle-naming-tip),
 :global(html.kikoerumanager-dark .subtitle-config-card .subtitle-filter-summary-pattern),
 :global(html.kikoerumanager-dark .subtitle-config-card .subtitle-filter-current-pattern),
 :global(html.kikoerumanager-dark .subtitle-config-card .subtitle-filter-field > span) {

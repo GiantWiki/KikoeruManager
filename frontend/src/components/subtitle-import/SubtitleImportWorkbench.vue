@@ -310,6 +310,7 @@ function getSubtitleWorkbenchOptions() {
   const saved = loadSubtitleImportOptions()
   return {
     namingStrategy: saved?.namingStrategy === 'subtitle' ? 'subtitle' : 'audio',
+    publishMode: saved?.publishMode === 'flat' ? 'flat' : 'subdir',
     useFilterRules: saved?.useFilterRules ?? false,
     subtitleFilterRules: (saved?.subtitleFilterRules || []).map(rule => normalizeSubtitleFilterRule(rule)).filter(rule => rule.pattern.trim()),
     aiMatchMode: normalizeAISubtitleMatchMode(saved?.aiMatchMode || saved?.ai_match_mode),
@@ -548,6 +549,7 @@ watch(() => subtitleOptions.value.namingStrategy, () => {
 watch(subtitleOptions, (value) => {
   saveJson(SUBTITLE_IMPORT_OPTIONS_KEY, {
     namingStrategy: value.namingStrategy === 'subtitle' ? 'subtitle' : 'audio',
+    publishMode: value.publishMode === 'flat' ? 'flat' : 'subdir',
     useFilterRules: value.useFilterRules !== false,
     subtitleFilterRules: (value.subtitleFilterRules || []).map(rule => normalizeSubtitleFilterRule(rule)),
     aiMatchMode: normalizeAISubtitleMatchMode(value.aiMatchMode),
@@ -2411,7 +2413,8 @@ async function applySubtitleManualPairs() {
     await rjSubtitleApi.completeManual(currentTaskId, {
       appliedPairs: appliedPairCount,
       deletedSubtitles: unusedSubtitleRows.length,
-      namingStrategy: subtitleOptions.value.namingStrategy || 'audio'
+      namingStrategy: subtitleOptions.value.namingStrategy || 'audio',
+      publishMode: subtitleOptions.value.publishMode === 'flat' ? 'flat' : 'subdir'
     })
 
     await scheduleFinalIndexMoves(phaseTwoRenamed)
