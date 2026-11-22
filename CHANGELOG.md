@@ -2,6 +2,24 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.75（2026-11-22）
+
+### 新增
+- **字幕补配配对面板新增「反命名」开关**：以字幕名为准，配对后把**音频文件重命名为字幕名**；关闭（默认）保持原行为，字幕改名为音频名。此前该命名策略只存在于「任务总览」的参数面板，用户在「筛选与配对」页面看不到也无法切换，等于功能不可达。现复用既有 `namingStrategy`（`audio`/`subtitle`），不引入第二套状态，持久化与默认值均未变；`/subtitle-import` 与库存内嵌工作台两条配对路径同时生效。
+- **字幕补配新增「平铺到音频根目录」开关**：默认关闭，仍写入作品目录下的 `subtitles/` 子目录；打开后字幕逐文件写入音频所在的作品根目录。后端新增 `publish_mode='subdir'|'flat'`（默认 `subdir`），由 `manual-complete` 请求在调用 finalize 之前写入任务元数据。
+
+### 修复
+- **平铺发布绝不复用整目录替换**：原发布逻辑是 `copytree` 到 stage 后 `os.replace` 整个目标目录。若直接把目标改成作品根目录，会**替换整个作品文件夹、删除全部音频**。现 flat 走独立分支逐文件写入：本地用独占创建（`open(..., 'xb')`）从物理上杜绝覆盖既有文件，群晖逐文件上传且底层 `overwrite=False`；同名冲突跳过并记入 `skipped_files`，不静默覆盖。
+- **平铺发布后的索引通知与结果校验**：索引只重扫作品根目录（原实现只认 `subtitles/`）；结果校验改为按本次 `published_files` 生成 `expected_count`/`expected_relative_paths`，避免把根目录音频或无关旧字幕计入而假成功。
+- **平铺字幕的既存检测盲区**：`_count_existing_subtitles` / `_count_remote_existing_subtitles` 原先只统计 `subtitles/` 子树，平铺后会被判为「没有字幕」，导致 `ready_for_import` 误为 True、「已有字幕跳过」失效、可能重复导入。现本地与群晖远端都补充作品根目录一层（不递归、只认字幕扩展名、按 `relative_path` 去重）；两条「清空字幕」删除路径显式传 `include_root_subtitles=False`，只删 `subtitles/`，避免虚报 `deleted_subtitles`。
+- **非法 `publish_mode` 三层拒绝**：Pydantic `field_validator`、路由守卫（HTTP 400）、finalize 各拦一次，不静默降级。
+
+### 测试
+- 新增 `test_flat_publish_audio_safety.py` **5 项通过**：真实临时目录 + 真实文件 I/O，断言平铺后作品根目录及子目录音频的路径集合、sha256、size、inode 全部不变；并用 monkeypatch 把 `os.replace`/`copytree`/`move` 替换为抛错函数，证明 flat 分支完全不执行整目录替换；另有控制用例复现旧逻辑确实会清空音频，以及「全部冲突时不得误报成功」的探针。
+- `test_linked_subtitle_import_service.py` 新增 6 项：`publish_mode` 写在 finalize 之前、缺省回落 `subdir`、大小写归一、非法值 422/400、finalize 消费元数据。
+- `test_rj_subtitle_service.py` 新增 8 项：根目录字幕计入、仅 `subtitles/` 时数值不变、混合不重复计数、不递归不计音频、清空路径排除根目录、本地与远端两条计数、`_summarize_candidate` 端到端 `has_existing_subtitles=True`。
+- 前端新增 `SubtitleConfigRail.inverseNaming.test.js`（7 项）与 `SubtitleConfigRail.flatPublish.test.js`（13 项），用 `@vue/test-utils` 真实挂载 pairing 面板，覆盖默认关闭、切换、非 pairing 不渲染、两条宿主路径传参、旧 localStorage 回落 `subdir`、`completeManual` 请求体映射；两者均做变异对照（改坏 `aria-label` 后用例如期失败）证明可抓错。
+- 回归：后端三文件 **79 passed / 2 failed**，两个失败在干净 HEAD worktree 上同样失败（`test_refresh_pending_preview_candidates_force_requeries_existing_candidates` 与 `test_runtime_subtitle_filter_keeps_normal_audio_tracks_and_excludes_explicit_variants`），非本次回归；前端 **23 文件 / 119 用例通过**；前端构建通过。
 ## v2.6.74（2026-11-12）
 
 ### 修复
@@ -956,3 +974,4 @@
 - 修复：移动 getFileTree 到顶层作用域（在 moveIndexFencesMaterialized 之前），使 handleLibraryRowContextMenuAction 能访问 getFileTree
 - 修复：为 moveIndexFencesMaterialized 添加闭合大括号
 - 移除多余的闭合大括号
+
