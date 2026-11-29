@@ -2084,6 +2084,14 @@ class LibraryIndexService:
 
     # ========== 状态 ==========
 
+    def get_status_readonly(self, library_id: str) -> Optional[IndexStatus]:
+        """只读持久化状态，不修复中断 syncing，也不获取索引写预算。
+
+        启动恢复和需要兼容历史行为的显式状态入口仍应调用 get_status；
+        仅需计算视图版本等纯读取场景使用本方法，避免读操作反过来排队写锁。
+        """
+        return self._store.get_status(library_id)
+
     def get_status(self, library_id: str) -> Optional[IndexStatus]:
         return self.normalize_interrupted_syncing_status(library_id)
 

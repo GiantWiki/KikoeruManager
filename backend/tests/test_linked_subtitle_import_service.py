@@ -260,6 +260,7 @@ async def test_refresh_pending_preview_candidates_force_requeries_existing_candi
     service.search_target_candidates.assert_awaited_once_with(
         "RJ01582352",
         preferred_library_id="asmr",
+        fallback_rjcodes=["RJ01592352"],
     )
     assert refreshed["candidates"][0]["folder_path"] == "D:/library/renamed/RJ01582352"
     assert refreshed["selected_candidate"]["folder_path"] == "D:/library/renamed/RJ01582352"
