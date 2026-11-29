@@ -95,12 +95,19 @@ def library_index_name_sort_key(value: Any) -> str:
             parts.append(f"0{escaped}{_NATURAL_SORT_DELIMITER}")
     return "".join(parts)
 
+# ``tasks.type`` 存 ``TaskType`` 枚举值。历史长度 20 装不下
+# ``baidu_netdisk_download``(22) / ``circle_completion_refresh_selected``(34) 等长任务类型，
+# 快照写入会被 PostgreSQL 以 StringDataRightTruncation 拒绝。这里统一放宽到 64，
+# 且迁移只允许加宽，绝不做截断。新增 TaskType 时不得再次缩短该上限。
+TASK_TYPE_MAX_LENGTH = 64
+
+
 class Task(Base):
     """任务表"""
     __tablename__ = 'tasks'
     
     id = Column(String(36), primary_key=True)
-    type = Column(String(20))  # EXTRACT, FILTER, METADATA, RENAME, AUTO_PROCESS
+    type = Column(String(TASK_TYPE_MAX_LENGTH))  # TaskType 枚举值，最长 34 字符
     status = Column(String(20))  # PENDING, PROCESSING, PAUSED, COMPLETED, FAILED
     source_path = Column(Text)
     output_path = Column(Text)
@@ -3366,6 +3373,64 @@ def _add_column_if_missing(
     return True
 
 
+def _column_character_maximum_length(conn, table_name: str, column_name: str) -> Optional[int]:
+    """返回 varchar 列的长度上限；文本列或列不存在时返回 None。"""
+    row = conn.execute(
+        text(
+            """
+            SELECT character_maximum_length
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = :table_name
+               AND column_name = :column_name
+            """
+        ),
+        {"table_name": table_name, "column_name": column_name},
+    ).fetchone()
+    if not row:
+        return None
+    raw = row[0]
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _migrate_tasks_schema(conn, existing_tables: Optional[set[str]] = None) -> None:
+    """把既有部署的 ``tasks.type`` 加宽到 ``TASK_TYPE_MAX_LENGTH``。
+
+    只做加宽，不做截断：长任务类型（如 ``baidu_netdisk_download``）一旦被缩短，
+    重启恢复与任务中心读路径就再也匹配不上具体通道。已经是 TEXT 或更宽 varchar
+    的列保持原样，避免无意义的重写整表。
+    """
+    table_name = "tasks"
+    if existing_tables is not None and table_name not in existing_tables:
+        return
+    current_length = _column_character_maximum_length(conn, table_name, "type")
+    if current_length is not None and current_length >= TASK_TYPE_MAX_LENGTH:
+        return
+    target = f"VARCHAR({TASK_TYPE_MAX_LENGTH})"
+    if current_length is None:
+        # 列不存在（老库）或已经是 TEXT：不做任何破坏性改写。
+        if not _column_exists(conn, table_name, "type"):
+            _db_logger.warning("[数据库] %s.type 列不存在，跳过任务类型长度加宽", table_name)
+        return
+    conn.execute(text(f"ALTER TABLE {table_name} ALTER COLUMN type TYPE {target}"))
+    _db_logger.info(
+        "[数据库] 已将 %s.type 从 VARCHAR(%s) 加宽到 %s，避免长任务类型持久化失败",
+        table_name,
+        current_length,
+        target,
+    )
+    updated_length = _column_character_maximum_length(conn, table_name, "type")
+    if updated_length is not None and updated_length < TASK_TYPE_MAX_LENGTH:
+        raise RuntimeError(
+            f"{table_name}.type 长度升级失败，当前长度={updated_length}"
+        )
+
+
 def _migrate_dlsite_bonus_probe_cache_schema(conn, existing_tables: Optional[set[str]] = None) -> None:
     table_name = "dlsite_bonus_probe_cache"
     if existing_tables is not None and table_name not in existing_tables:
@@ -4269,6 +4334,7 @@ def _migrate_compat_schema(conn) -> None:
         "dlsite_bonus_probe_cache",
         "notification_inbox_items",
         "work_metadata",
+        "tasks",
     ))
     compat_index_specs = [
         spec
@@ -4291,6 +4357,7 @@ def _migrate_compat_schema(conn) -> None:
         existing_columns = _existing_columns(conn, "notification_templates", ("editor_mode", "blocks"))
         _add_column_if_missing(conn, "notification_templates", "editor_mode", "VARCHAR(20)", "'html'", existing_columns=existing_columns)
         _add_column_if_missing(conn, "notification_templates", "blocks", "JSONB", "'[]'::jsonb", existing_columns=existing_columns)
+    _migrate_tasks_schema(conn, existing_tables)
     if "work_metadata" in existing_tables:
         existing_columns = _existing_columns(
             conn,

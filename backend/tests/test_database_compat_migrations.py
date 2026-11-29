@@ -7,11 +7,31 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
 from app.models import database
+from app.core import task_engine as _task_engine
+
+
+class _CompatProbeResult:
+    """探测用空结果集：让只读校验型迁移在无真实连接时安全跳过。"""
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+    def scalar(self):
+        return None
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return []
 
 
 class _CompatProbeConnection:
     def execute(self, *_args, **_kwargs):
-        return None
+        return _CompatProbeResult()
 
 
 @pytest.fixture
@@ -235,6 +255,157 @@ def test_init_db_does_not_mark_done_when_migration_fails(monkeypatch):
     assert database._init_db_done is False
 
 
+def test_tasks_type_column_uses_task_type_max_length():
+    table = database.Task.__table__
+
+    type_column = table.c.type
+    assert type_column.type.length == database.TASK_TYPE_MAX_LENGTH
+    assert database.TASK_TYPE_MAX_LENGTH >= 64
+
+    longest_task_type = max(
+        len(member.value)
+        for member in _task_engine.TaskType
+    )
+    assert longest_task_type <= database.TASK_TYPE_MAX_LENGTH, (
+        f"最长 TaskType 为 {longest_task_type} 字符，超过 tasks.type 上限 "
+        f"{database.TASK_TYPE_MAX_LENGTH}"
+    )
+
+
+def test_compat_schema_probe_includes_tasks(monkeypatch):
+    probed = {}
+    received = {}
+
+    def fake_existing_tables(_conn, table_names):
+        names = tuple(table_names)
+        probed["names"] = names
+        return set(names)
+
+    def fake_migrate_tasks_schema(_conn, existing_tables=None):
+        received["existing_tables"] = set(existing_tables or ())
+
+    monkeypatch.setattr(database, "_existing_tables", fake_existing_tables)
+    monkeypatch.setattr(database, "_load_index_definitions", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(database, "_ensure_indexes_exist", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_existing_columns", lambda *_args, **_kwargs: set(_args[2] or ()))
+    monkeypatch.setattr(database, "_migrate_library_index_entries_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_library_index_status_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_library_index_consistency_tables", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_library_owned_works_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_work_canonical_links_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_activity_logs_projection", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_activity_log_daily_stats", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_dlsite_bonus_probe_cache_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_notification_inbox_items_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(database, "_migrate_tasks_schema", fake_migrate_tasks_schema)
+
+    database._migrate_compat_schema(_CompatProbeConnection())
+
+    assert "tasks" in probed["names"]
+    assert "tasks" in received["existing_tables"]
+
+
+def test_migrate_tasks_schema_widens_varchar_20_without_truncation(monkeypatch):
+    executed = []
+    lengths = {"type": 20}
+
+    class FakeConn:
+        def execute(self, stmt, *_args, **_kwargs):
+            sql = str(stmt)
+            executed.append(sql)
+            if "ALTER COLUMN type TYPE VARCHAR(64)" in sql:
+                lengths["type"] = 64
+            return _CompatProbeResult()
+
+    monkeypatch.setattr(
+        database,
+        "_column_character_maximum_length",
+        lambda _conn, _table, column: lengths.get(column),
+    )
+    monkeypatch.setattr(database, "_column_exists", lambda *_args, **_kwargs: True)
+
+    database._migrate_tasks_schema(FakeConn(), {"tasks"})
+
+    assert any("ALTER COLUMN type TYPE VARCHAR(64)" in sql for sql in executed)
+    # 只允许加宽，禁止任何截断表达式。
+    assert not any("left(" in sql.lower() or "substr" in sql.lower() for sql in executed)
+    assert lengths["type"] == 64
+
+
+def test_migrate_tasks_schema_skips_already_wide_column(monkeypatch):
+    executed = []
+    migrated = []
+
+    class FakeConn:
+        def execute(self, stmt, *_args, **_kwargs):
+            executed.append(str(stmt))
+            return _CompatProbeResult()
+
+    monkeypatch.setattr(
+        database,
+        "_column_character_maximum_length",
+        lambda _conn, _table, _column: 64,
+    )
+    monkeypatch.setattr(
+        database,
+        "_column_exists",
+        lambda *_args, **_kwargs: migrated.append(True) or True,
+    )
+
+    database._migrate_tasks_schema(FakeConn(), {"tasks"})
+
+    assert executed == []
+
+
+def test_migrate_tasks_schema_skips_text_column(monkeypatch):
+    executed = []
+
+    class FakeConn:
+        def execute(self, stmt, *_args, **_kwargs):
+            executed.append(str(stmt))
+            return _CompatProbeResult()
+
+    monkeypatch.setattr(
+        database,
+        "_column_character_maximum_length",
+        lambda _conn, _table, _column: None,
+    )
+    # TEXT 列已经比 VARCHAR(64) 更宽松，不得触发任何 ALTER。
+    monkeypatch.setattr(database, "_column_exists", lambda *_args, **_kwargs: True)
+
+    database._migrate_tasks_schema(FakeConn(), {"tasks"})
+
+    assert executed == []
+
+
+def test_migrate_tasks_schema_skips_missing_table(monkeypatch):
+    executed = []
+
+    class FakeConn:
+        def execute(self, stmt, *_args, **_kwargs):
+            executed.append(str(stmt))
+            return _CompatProbeResult()
+
+    database._migrate_tasks_schema(FakeConn(), {"processed_archives"})
+
+    assert executed == []
+
+
+def test_migrate_tasks_schema_raises_when_width_stays_short(monkeypatch):
+    class FakeConn:
+        def execute(self, _stmt, *_args, **_kwargs):
+            return _CompatProbeResult()
+
+    monkeypatch.setattr(
+        database,
+        "_column_character_maximum_length",
+        lambda _conn, _table, _column: 20,
+    )
+
+    with pytest.raises(RuntimeError, match="tasks.type"):
+        database._migrate_tasks_schema(FakeConn(), {"tasks"})
+
+
 def test_library_index_consistency_models_use_generation_constraint():
     entry_table = database.LibraryIndexEntry.__table__
     operation_table = database.LibraryIndexMutationOperation.__table__
@@ -437,6 +608,143 @@ def test_compat_schema_runs_library_index_consistency_upgrade(monkeypatch):
     database._migrate_compat_schema(_CompatProbeConnection())
 
     assert called == [True]
+
+
+def test_tasks_type_accepts_longest_task_type_in_postgresql(db_engine):
+    """真实 PostgreSQL：tasks.type 必须能写入最长任务类型且原样回读。"""
+    longest = max(
+        (member.value for member in _task_engine.TaskType),
+        key=len,
+    )
+    with db_engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM tasks WHERE id = :task_id"),
+            {"task_id": "task-type-width-probe"},
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO tasks(id, type, status, source_path, progress, current_step)
+                VALUES (:task_id, :task_type, 'pending', '/tmp/probe.zip', 0, '')
+                """
+            ),
+            {"task_id": "task-type-width-probe", "task_type": longest},
+        )
+
+    with db_engine.connect() as conn:
+        stored = conn.execute(
+            text("SELECT type FROM tasks WHERE id = 'task-type-width-probe'")
+        ).scalar()
+        column_length = conn.execute(text(
+            """
+            SELECT character_maximum_length
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'tasks'
+               AND column_name = 'type'
+            """
+        )).scalar()
+
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM tasks WHERE id = 'task-type-width-probe'"))
+
+    assert stored == longest
+    assert int(column_length) >= len(longest)
+
+
+def test_compat_migration_widens_legacy_tasks_type_in_postgresql(db_engine):
+    """既有部署：_migrate_compat_schema 必须把 tasks.type 从 VARCHAR(20) 加宽。"""
+    with db_engine.begin() as conn:
+        conn.execute(text("ALTER TABLE tasks ALTER COLUMN type TYPE VARCHAR(20)"))
+
+    with db_engine.begin() as conn:
+        database._migrate_compat_schema(conn)
+
+    with db_engine.connect() as conn:
+        column_length = conn.execute(text(
+            """
+            SELECT character_maximum_length
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'tasks'
+               AND column_name = 'type'
+            """
+        )).scalar()
+        assert int(column_length) == database.TASK_TYPE_MAX_LENGTH
+
+        longest = max((member.value for member in _task_engine.TaskType), key=len)
+        conn.execute(text("DELETE FROM tasks WHERE id = 'task-type-compat-probe'"))
+        conn.execute(
+            text(
+                """
+                INSERT INTO tasks(id, type, status, source_path, progress, current_step)
+                VALUES ('task-type-compat-probe', :task_type, 'pending', '/tmp/probe.zip', 0, '')
+                """
+            ),
+            {"task_type": longest},
+        )
+        stored = conn.execute(
+            text("SELECT type FROM tasks WHERE id = 'task-type-compat-probe'")
+        ).scalar()
+        conn.execute(text("DELETE FROM tasks WHERE id = 'task-type-compat-probe'"))
+
+    assert stored == longest
+
+
+def test_alembic_task_type_width_upgrade_is_reversible(
+    alembic_test_database,
+):
+    target_engine, alembic_config = alembic_test_database
+    previous_revision = "20260802_0001_library_index_children_index_cleanup"
+    command.upgrade(alembic_config, previous_revision)
+
+    with target_engine.begin() as conn:
+        conn.execute(text("ALTER TABLE tasks ALTER COLUMN type TYPE VARCHAR(20)"))
+
+    command.upgrade(alembic_config, "head")
+
+    inspector = inspect(target_engine)
+    type_column = {
+        column["name"]: column
+        for column in inspector.get_columns("tasks")
+    }["type"]
+    assert type_column["type"].length == 64
+
+    longest = max((member.value for member in _task_engine.TaskType), key=len)
+    with target_engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO tasks(id, type, status, source_path, progress, current_step)
+                VALUES ('task-type-alembic-probe', :task_type, 'pending', '/tmp/probe.zip', 0, '')
+                """
+            ),
+            {"task_type": longest},
+        )
+    with target_engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT type FROM tasks WHERE id = 'task-type-alembic-probe'")
+        ).scalar() == longest
+
+    # 存在长任务类型时，降级必须拒绝而不是悄悄截断。
+    with pytest.raises(RuntimeError, match="拒绝收窄 tasks.type"):
+        command.downgrade(alembic_config, previous_revision)
+    with target_engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT type FROM tasks WHERE id = 'task-type-alembic-probe'")
+        ).scalar() == longest
+
+    # 清理长类型快照后，降级可以安全收窄回 VARCHAR(20)。
+    with target_engine.begin() as conn:
+        conn.execute(text("DELETE FROM tasks WHERE id = 'task-type-alembic-probe'"))
+    command.downgrade(alembic_config, previous_revision)
+
+    downgraded = inspect(target_engine)
+    downgraded_type = {
+        column["name"]: column
+        for column in downgraded.get_columns("tasks")
+    }["type"]
+    assert downgraded_type["type"].length == 20
 
 
 def test_library_index_consistency_schema_is_created_in_postgresql(db_engine):
