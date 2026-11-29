@@ -2,6 +2,34 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.76（2026-11-29）
+
+### 新增
+- **任务详情保留源链接并支持主动回填**：任务创建后输入框会移除已提交链接，取消或失败后用户无处取回。现在详情展开可见「源链接」区块，支持逐行复制与「重新填入下载输入框」；回填只追加、身份相同时只补提取码，**绝不覆盖已有草稿、不改写带人话标注的行**，并强制重新预览。回填由用户点击触发，走独立端点 `POST /api/download/tasks/{id}/refill-source-urls`，不进状态响应、列表与 metadata 白名单。
+- **任务详情显示排队原因与等待时长**：等待任务不再只显示「等待中」，可看到在等哪条通道、通道上限与已等待时间；补「已取消」状态展示。
+- **设置页新增「同时运行任务数」**：ASMR / HTTP 外链 / 百度网盘各自独立配置，与文件级并发分开。
+
+### 修复
+- **百度下载任务在重启后静默消失**：`tasks.type` 只有 `VARCHAR(20)`，而 `baidu_netdisk_download` 为 22 字符、`circle_completion_refresh_selected` 为 34 字符，PostgreSQL 直接拒绝写入，异常被 `persist_task_snapshot` 吞掉只剩一条 warning，任务中心因此拿不到事实源。现扩到 64 并补 Alembic 迁移与兼容迁移，只加宽不截断，存在超长行时拒绝降级。
+- **下载临时文件反复触发库存索引**：现场日志中 `.part` 在数分钟内被单文件 upsert 上百次，`.aria2`、`.aria2-rpc`、百度 `.baidu-netdisk-staging` 同样被索引。现做三层拦截（事件入口、dispatch、scanner），`.aria2` 删除映射回目标文件做最终 reconcile 保证大小正确，百度 staging 落地后整棵子树入索引。
+- **慢下载任务堵住快下载任务**：ASMR / HTTP / 百度原先共用一个下载槽位且上限借用 ASMR 文件并发。百度任务等过 21 分钟，前一个 Transfer.it 完成后 18ms 才启动。现拆为四条独立通道，HTTP 满不阻塞百度、反之亦然，处理通道独立；任务级并发与文件级并发分离，`resource_budget.network_download` 安全预算保留。
+- **任务中心概览把整个前端冻结数分钟**：`GET /api/task-center/overview` 在 async 事件循环里同步走到 `inventory_index_view_token → get_status → normalize_interrupted_syncing_status → upsert_status`，抢 `library_index_write` 写预算，实测卡 263 秒，期间首页、库存、通知接口全部超时。现新增纯读 `get_status_readonly`，读取视图 token 不再触发写状态；待导入列表的三段 DB 访问全部移出事件循环。
+- **回填会用另一条分享覆盖草稿**：身份判定只保留 `origin+pathname`、丢弃全部 query，导致不同 `share/init?surl=` 与 Google Drive `open?id=` 被当成同一条，回填会整行替换草稿并静默丢条。现只剔除提取码键、保留其余 query（排序后序列化）。
+- **剥参产生畸形链接且脱敏可被绕过**：正则剥离时把 `?` 一并吃掉，`?pwd=9z8y&foo=bar` 变成 `&foo=bar`；残留参数不在 query 位置后 `mask_http_download_url` 的 `parsed.query` 为空，整段落到只抹 `user:pass@` 的兜底分支。现改为按 key 过滤重建 query，`#` fragment 与多参数场景同样正确。
+- **畸形 URL 打 500**：畸形端口或畸形 hostname 会让回填端点抛 `ValueError`。现已纳入异常保护并可用正则兜底，lookalike 域名仍拒绝。
+
+### 已知限制
+- 回填端点**没有独立的 per-endpoint 鉴权**，仅受全局安全门禁保护（门禁默认关闭）。定位为单机 / 可信网络使用，建议在多人环境启用安全门禁。
+- 回填后「可再次预览」目前只做到解析级回环验证，未接入真实百度网络预览。
+- ASMR / 百度的文件级并发暂无独立单测。
+- GitNexus 默认 512KB 阈值会静默跳过 `routes.py`、`library_manager.py` 等大文件，做影响面分析需显式提高 `GITNEXUS_MAX_FILE_SIZE`。
+
+### 测试
+- 后端：任务类型迁移 28 项、库存索引临时文件相关 114 项、调度/任务中心/取消/HTTP/百度聚合 **188 项**（连续三轮一致）、回填与脱敏 43 项，均在隔离 PostgreSQL 18.4 上运行。
+- 前端：`_sourceUrlRefill` 37 项，全量 **25 文件 / 160 项**通过；`npm run build` 通过。
+- 对抗式核验：把身份判定退回旧实现、去掉畸形 URL 保护、退回正则剥参、把索引 token 改回写路径，对应回归用例均会失败。
+- 未做真实浏览器点击与视觉验收，未在 Unraid/生产环境验证。
+
 ## v2.6.75（2026-11-22）
 
 ### 新增
