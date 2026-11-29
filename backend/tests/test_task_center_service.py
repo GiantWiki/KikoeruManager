@@ -16,6 +16,8 @@ from sqlalchemy.pool import StaticPool
 def _compile_jsonb_as_sqlite_json(_type, _compiler, **_kwargs):
     return "JSON"
 
+from tests.conftest import savepoint_session_factory_for_test_transaction
+
 from app.core.task_center_service import TaskCenterService
 from app.core.task_engine import Task, TaskEngine, TaskStatus, TaskType
 from app.models.database import Base, Task as TaskRecord, TaskCenterItem
@@ -1273,3 +1275,93 @@ async def test_dlsite_network_retry_reuses_original_engine_task(monkeypatch, tmp
     file_processor.process_file.assert_not_awaited()
     assert task.output_path == str(output)
     assert output.is_dir()
+
+
+def _bind_engine_sessions_to_savepoint_session(db_session):
+    """TaskEngine 的 SessionLocal：主线程 SAVEPOINT，后台线程独立连接。
+
+    ``persist_task_snapshot`` 内部会 ``commit()``，主线程必须走 SAVEPOINT 才能
+    既真实提交又不结束 conftest 外层事务、不破坏回滚隔离（t9/t1 需求）。但
+    TaskEngine 还会把物化快照写入丢到后台线程，若共用 db_session 连接，会在
+    teardown 后偶发 InvalidSavepointSpecification / INERROR 污染后续 setup。
+    conftest 的工厂按线程分流，彻底消除这条竞态。
+    """
+    return savepoint_session_factory_for_test_transaction(db_session)
+
+
+@pytest.mark.parametrize(
+    "task_type",
+    [
+        TaskType.BAIDU_NETDISK_DOWNLOAD,
+        TaskType.CIRCLE_COMPLETION_REFRESH_SELECTED,
+        TaskType.LIBRARY_FOLDER_COMPLETION_PREVIEW,
+        TaskType.CIRCLE_COMPLETION_DOWNLOAD_BATCH,
+    ],
+    ids=lambda task_type: task_type.value,
+)
+def test_long_task_type_snapshot_round_trips_on_postgresql(
+    db_session,
+    monkeypatch,
+    task_type,
+):
+    """真实 PostgreSQL：长任务类型必须原样落库并可通过重启恢复读回。
+
+    覆盖 ``baidu_netdisk_download``(22) 以及更长的 circle_completion 系列，
+    保证 ``tasks.type`` 加宽后没有截断、也没有在恢复路径上被丢弃。
+    """
+    import app.models.database as database_module
+    import app.core.task_center_materialization_service as materialization_module
+
+    factory = _bind_engine_sessions_to_savepoint_session(db_session)
+    monkeypatch.setattr(database_module, "SessionLocal", factory)
+    monkeypatch.setattr(materialization_module, "SessionLocal", factory)
+    monkeypatch.setattr(materialization_module, "_task_center_materialization_service", None)
+
+    assert len(task_type.value) > 20, "该用例只覆盖超过历史 VARCHAR(20) 上限的长任务类型"
+
+    engine = TaskEngine()
+    monkeypatch.setattr(engine, "persist_task_center_item_snapshot", Mock())
+
+    # tasks.id 是 VARCHAR(36)，任务 id 必须留在该上限内，避免干扰 type 长度断言。
+    task = Task(
+        task_type,
+        "pan.baidu.com/s/probe",
+        task_id=f"lt-{len(task_type.value)}-{task_type.name.lower()}"[:36],
+        metadata={"task_domain": "baidu_netdisk"},
+    )
+
+    engine.persist_task_snapshot(task)
+
+    row = db_session.query(TaskRecord).filter(TaskRecord.id == task.id).one()
+    assert row.type == task_type.value
+
+    restored_engine = TaskEngine()
+    restored_engine.load_persisted_queue_tasks()
+
+    restored = restored_engine.get_task(task.id)
+    assert restored is not None, f"{task_type.value} 快照未能从数据库恢复"
+    assert restored.type == task_type
+
+
+def test_long_task_type_snapshot_is_not_truncated_on_postgresql(db_session, monkeypatch):
+    """加宽后仍不得截断：写入值与回读值必须逐字符相等。"""
+    import app.models.database as database_module
+    import app.core.task_center_materialization_service as materialization_module
+
+    factory = _bind_engine_sessions_to_savepoint_session(db_session)
+    monkeypatch.setattr(database_module, "SessionLocal", factory)
+    monkeypatch.setattr(materialization_module, "SessionLocal", factory)
+    monkeypatch.setattr(materialization_module, "_task_center_materialization_service", None)
+
+    engine = TaskEngine()
+    monkeypatch.setattr(engine, "persist_task_center_item_snapshot", Mock())
+
+    task_type = TaskType.CIRCLE_COMPLETION_REFRESH_SELECTED
+    task = Task(task_type, "/tmp/source", task_id="task-no-truncate")
+
+    engine.persist_task_snapshot(task)
+
+    row = db_session.query(TaskRecord).filter(TaskRecord.id == task.id).one()
+    assert row.type == task_type.value
+    assert len(row.type) == len(task_type.value) == 34
+    assert row.type == "circle_completion_refresh_selected"

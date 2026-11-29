@@ -3,11 +3,17 @@
 """
 import pytest
 import asyncio
+import json
 import os
 import shutil
+import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from datetime import datetime, timedelta
+from sqlalchemy.orm import sessionmaker
+
+from tests.conftest import savepoint_session_factory_for_test_transaction
 
 from app.config import settings as settings_module
 from app.core import task_engine as task_engine_module
@@ -23,8 +29,65 @@ from app.models.database import (
 )
 
 
-def test_get_task_engine_configures_processing_and_download_slots_separately(monkeypatch):
-    """处理任务和下载任务使用各自的顶层并发上限。"""
+@contextmanager
+def _restore_global_event_hook():
+    """快照 Task 类级全局事件钩子，退出时（含失败/异常）可靠还原。
+
+    TaskEngine 构造函数会把自身的 _emit_task_center_event 安装到 Task 类级全局
+    hook 上；若不还原，后续用例里的任务状态变化会回调到已销毁的引擎，进而访问
+    已关闭/回滚的测试库会话，制造随机的 ConnectionTimeout。
+    """
+    previous = getattr(Task, "_global_event_hook", None)
+    try:
+        yield
+    finally:
+        Task.set_global_event_hook(previous)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_task_global_event_hook():
+    """每个用例都隔离类级事件钩子，防止任何 TaskEngine 构造泄漏到后续用例。"""
+    with _restore_global_event_hook():
+        yield
+
+
+def _session_factory_on_test_transaction(db_session):
+    """让被测代码拿到独立 Session：主线程走 SAVEPOINT，后台线程走独立连接。
+
+    主线程保留 t9 的 SAVEPOINT 语义（生产 Session 的 commit 只释放 SAVEPOINT，
+    db.close() 后对象仍可回读，外层 rollback 保证隔离）。TaskEngine 后台物化线程
+    改用独立连接，避免跨线程共享 db_session 连接造成偶发 setup ERROR。
+    """
+    return savepoint_session_factory_for_test_transaction(db_session)
+
+
+def test_savepoint_factory_routes_background_thread_to_independent_connection(db_session):
+    """后台线程不能复用测试连接：否则用例结束后会偶发污染下一次 setup。"""
+    factory = savepoint_session_factory_for_test_transaction(db_session)
+    main_session = factory()
+    main_connection = main_session.connection()
+    try:
+        assert main_connection is db_session.connection(), "主线程必须走 SAVEPOINT 共享测试连接"
+
+        box = {}
+
+        def background_session():
+            session = factory()
+            box["connection"] = session.connection()
+            box["bind"] = session.get_bind()
+            session.close()
+
+        thread = threading.Thread(target=background_session)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "后台线程会话创建超时"
+        assert box["connection"] is not main_connection, "后台线程不得复用测试连接"
+    finally:
+        main_session.close()
+
+
+def test_get_task_engine_configures_four_lanes_and_hot_updates(monkeypatch):
+    """四条任务通道独立热更新，ASMR 文件并发不再充当共享任务上限。"""
     engine = Mock()
     monkeypatch.setattr(task_engine_module, "_task_engine", engine)
     monkeypatch.setattr(
@@ -32,31 +95,129 @@ def test_get_task_engine_configures_processing_and_download_slots_separately(mon
         "get_config",
         lambda: SimpleNamespace(
             processing=SimpleNamespace(max_workers=2),
-            asmr_sync=SimpleNamespace(max_concurrent_downloads=5),
+            asmr_sync=SimpleNamespace(max_concurrent_tasks=2, max_concurrent_downloads=5),
+            http_downloader=SimpleNamespace(max_concurrent_tasks=3),
+            baidu_netdisk=SimpleNamespace(max_concurrent_tasks=1),
         ),
     )
 
     assert task_engine_module.get_task_engine() is engine
-    engine.set_max_concurrent.assert_called_once_with(2)
-    engine.set_max_concurrent_downloads.assert_called_once_with(5)
+    engine.set_task_lane_limits.assert_called_once_with({
+        "processing": 2,
+        "asmr_sync": 2,
+        "http_download": 3,
+        "baidu_netdisk": 1,
+    })
+    engine.set_max_concurrent.assert_not_called()
+    engine.set_max_concurrent_downloads.assert_not_called()
 
 
+def test_global_event_hook_is_restored_after_engine_fixture_and_on_exception():
+    """钩子恢复回归：TaskEngine 安装的类级 hook 必须在退出时还原到安装前的值。"""
+    sentinel = Mock(name="previous_global_hook")
+    Task.set_global_event_hook(sentinel)
 
-def test_get_task_engine_reserves_asmr_file_download_slots(monkeypatch):
-    """任务引擎容量至少覆盖全局文件并发，后续 RJ 才能使用空余槽位。"""
-    engine = Mock()
+    # 正常退出路径：构造引擎会覆盖 hook，_restore_global_event_hook 退出后必须还原。
+    with _restore_global_event_hook():
+        engine = TaskEngine(max_concurrent=1)
+        installed = getattr(Task, "_global_event_hook", None)
+        assert getattr(installed, "__self__", None) is engine
+    assert getattr(Task, "_global_event_hook", None) is sentinel
+
+    # 异常退出路径：with 块内抛错也不能把引擎回调留在 Task 类上。
+    with pytest.raises(RuntimeError):
+        with _restore_global_event_hook():
+            engine = TaskEngine(max_concurrent=1)
+            installed = getattr(Task, "_global_event_hook", None)
+            assert getattr(installed, "__self__", None) is engine
+            raise RuntimeError("模拟用例异常")
+    assert getattr(Task, "_global_event_hook", None) is sentinel
+
+
+def test_legacy_download_setter_only_updates_asmr_lane():
+    engine = TaskEngine(task_lane_limits={
+        "processing": 2,
+        "asmr_sync": 2,
+        "http_download": 3,
+        "baidu_netdisk": 1,
+    })
+
+    engine.set_max_concurrent_downloads(7)
+
+    assert engine.task_lane_limits == {
+        "processing": 2,
+        "asmr_sync": 7,
+        "http_download": 3,
+        "baidu_netdisk": 1,
+    }
+
+
+def test_download_services_have_independent_task_concurrency_defaults():
+    assert settings_module.ASMRSyncConfig().max_concurrent_tasks == 1
+    assert settings_module.HttpDownloaderConfig().max_concurrent_tasks == 1
+    assert settings_module.BaiduNetdiskConfig().max_concurrent_tasks == 1
+
+
+def test_get_task_engine_hot_reloads_lane_limits_from_config(monkeypatch):
+    """配置热更新后，各下载通道上限独立生效，文件并发不再充当任务上限。"""
+    monkeypatch.setattr(task_engine_module, "_task_engine", None)
+    engine = TaskEngine(task_lane_limits={
+        "processing": 2,
+        "asmr_sync": 1,
+        "http_download": 1,
+        "baidu_netdisk": 1,
+    })
     monkeypatch.setattr(task_engine_module, "_task_engine", engine)
-    monkeypatch.setattr(
-        settings_module,
-        "get_config",
-        lambda: SimpleNamespace(
-            processing=SimpleNamespace(max_workers=2),
-            asmr_sync=SimpleNamespace(max_concurrent_downloads=5),
-        ),
-    )
 
+    def config_snapshot(http_tasks: int, asmr_files: int):
+        return lambda: SimpleNamespace(
+            processing=SimpleNamespace(max_workers=2),
+            asmr_sync=SimpleNamespace(max_concurrent_tasks=1, max_concurrent_downloads=asmr_files),
+            http_downloader=SimpleNamespace(max_concurrent_tasks=http_tasks, max_concurrent_downloads=9),
+            baidu_netdisk=SimpleNamespace(max_concurrent_tasks=4),
+        )
+
+    monkeypatch.setattr(settings_module, "get_config", config_snapshot(http_tasks=3, asmr_files=7))
     assert task_engine_module.get_task_engine() is engine
-    engine.set_max_concurrent.assert_called_once_with(5)
+    assert engine.task_lane_limits == {
+        "processing": 2,
+        "asmr_sync": 1,
+        "http_download": 3,
+        "baidu_netdisk": 4,
+    }
+
+    # http 任务数下调不影响百度；ASMR 文件并发从 7 变 9 也不改变 ASMR 任务通道。
+    monkeypatch.setattr(settings_module, "get_config", config_snapshot(http_tasks=1, asmr_files=9))
+    assert task_engine_module.get_task_engine() is engine
+    assert engine.task_lane_limits == {
+        "processing": 2,
+        "asmr_sync": 1,
+        "http_download": 1,
+        "baidu_netdisk": 4,
+    }
+
+
+def test_task_context_persists_lane_for_every_task_type():
+    Task.set_global_event_hook(None)
+    engine = TaskEngine(task_lane_limits={
+        "processing": 2,
+        "asmr_sync": 1,
+        "http_download": 1,
+        "baidu_netdisk": 1,
+    })
+    cases = {
+        TaskType.ASMR_SYNC_DOWNLOAD: "asmr_sync",
+        TaskType.HTTP_DOWNLOAD: "http_download",
+        TaskType.BAIDU_NETDISK_DOWNLOAD: "baidu_netdisk",
+        TaskType.AUTO_PROCESS: "processing",
+    }
+
+    for task_type, expected_lane in cases.items():
+        task = Task(task_type=task_type, source_path=f"/test/{expected_lane}")
+        engine.tasks[task.id] = task
+        engine._ensure_task_context(task)
+        assert task.task_metadata["lane"] == expected_lane
+        json.dumps(task.task_metadata)
 
 
 class TestTaskEngine:
@@ -64,12 +225,21 @@ class TestTaskEngine:
     
     @pytest.fixture
     def engine(self, monkeypatch):
-        """创建任务引擎实例，普通单元测试不访问外部数据库。"""
-        engine = TaskEngine(max_concurrent=2)
-        monkeypatch.setattr(engine, "persist_task_snapshot", Mock())
-        monkeypatch.setattr(engine, "persist_task_center_item_snapshot", Mock())
-        monkeypatch.setattr(engine, "enqueue_task_center_item_snapshot", Mock())
-        return engine
+        """创建任务引擎实例，普通单元测试不访问外部数据库。
+
+        TaskEngine 构造函数会把自身的事件回调装到 Task 类级全局 hook；必须用
+        yield + finally 在用例结束（成功/失败/异常）后还原安装前的值，否则后续
+        用例的任务状态变化会回调到本 fixture 的引擎，污染数据库会话。
+        """
+        previous_hook = getattr(Task, "_global_event_hook", None)
+        try:
+            engine = TaskEngine(max_concurrent=2)
+            monkeypatch.setattr(engine, "persist_task_snapshot", Mock())
+            monkeypatch.setattr(engine, "persist_task_center_item_snapshot", Mock())
+            monkeypatch.setattr(engine, "enqueue_task_center_item_snapshot", Mock())
+            yield engine
+        finally:
+            Task.set_global_event_hook(previous_hook)
     
     @pytest.fixture
     def sample_task(self):
@@ -284,6 +454,7 @@ class TestTaskEngine:
     @pytest.mark.asyncio
     async def test_download_starts_when_processing_lane_is_full(self):
         engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
         active_processing_task = Task(
             task_type=TaskType.AUTO_PROCESS,
             source_path="/test/RJ00000001.zip",
@@ -325,47 +496,234 @@ class TestTaskEngine:
         assert blocked_processing_task.status == TaskStatus.PENDING
 
     @pytest.mark.asyncio
-    async def test_processing_starts_when_download_lane_is_full(self):
+    @pytest.mark.parametrize(
+        ("active_type", "other_type"),
+        [
+            (TaskType.HTTP_DOWNLOAD, TaskType.BAIDU_NETDISK_DOWNLOAD),
+            (TaskType.BAIDU_NETDISK_DOWNLOAD, TaskType.HTTP_DOWNLOAD),
+        ],
+    )
+    async def test_http_and_baidu_lanes_do_not_block_each_other(
+        self,
+        active_type,
+        other_type,
+    ):
         engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
         active_download = Task(
-            task_type=TaskType.HTTP_DOWNLOAD,
-            source_path="https://example.com/file.zip",
+            task_type=active_type,
+            source_path="active-download",
             status=TaskStatus.PROCESSING,
         )
         blocked_download = Task(
-            task_type=TaskType.BAIDU_NETDISK_DOWNLOAD,
-            source_path="pan.baidu.com",
+            task_type=active_type,
+            source_path="blocked-same-lane",
         )
-        processing_task = Task(
-            task_type=TaskType.AUTO_PROCESS,
-            source_path="/test/RJ00000003.zip",
+        other_lane_task = Task(
+            task_type=other_type,
+            source_path="independent-lane",
         )
-        engine.tasks[active_download.id] = active_download
+        for task in (active_download, blocked_download, other_lane_task):
+            engine.tasks[task.id] = task
         engine.processing.add(active_download.id)
         started = asyncio.Event()
 
         async def process_task(task):
-            started.set()
             with task._set_state_silent():
-                task.status = TaskStatus.COMPLETED
-            engine.processing.discard(task.id)
+                task.status = TaskStatus.PROCESSING
+            if task is other_lane_task:
+                started.set()
 
         engine._process_task = process_task
-        engine.tasks[blocked_download.id] = blocked_download
-        engine.tasks[processing_task.id] = processing_task
-        await engine.queue.put(blocked_download)
-        await engine.queue.put(processing_task)
+        engine._enqueue_task_nowait(blocked_download)
+        engine._enqueue_task_nowait(other_lane_task)
         worker = asyncio.create_task(engine._worker())
         try:
             await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.sleep(0.12)
         finally:
             engine._shutdown = True
             worker.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await worker
 
-        assert processing_task.status == TaskStatus.COMPLETED
+        assert other_lane_task.status == TaskStatus.PROCESSING
+        assert other_lane_task.id in engine.processing
         assert blocked_download.status == TaskStatus.PENDING
+        assert blocked_download.id not in engine.processing
+        queued = list(engine.queue._queue)
+        assert [task.id for task in queued].count(blocked_download.id) == 1
+        assert blocked_download.task_metadata["lane"] == engine._task_lane(active_download)
+        assert blocked_download.task_metadata["queue_reason"] == {
+            "code": "lane_capacity",
+            "lane": engine._task_lane(active_download),
+            "running": 1,
+            "limit": 1,
+            "message": f"{engine._TASK_LANE_LABELS[engine._task_lane(active_download)]}任务通道已满，等待空闲槽位（1/1）",
+        }
+        json.dumps(blocked_download.task_metadata)
+
+    def test_waiting_reason_hot_update_and_queue_rebuild_are_serializable_and_deduplicated(self):
+        engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
+        active = Task(
+            task_type=TaskType.HTTP_DOWNLOAD,
+            source_path="active",
+            status=TaskStatus.PROCESSING,
+        )
+        waiting = Task(task_type=TaskType.HTTP_DOWNLOAD, source_path="waiting")
+        engine.tasks[active.id] = active
+        engine.tasks[waiting.id] = waiting
+        engine.processing.add(active.id)
+
+        # worker 因通道已满轮转回队列：保留 queue_reason，供任务中心展示在等哪条通道。
+        engine._set_task_lane_wait(waiting, engine._task_lane_status(waiting))
+        assert engine._enqueue_task_nowait(waiting, hold_wait_reason=True) is True
+        assert engine.queue.qsize() == 1
+        assert waiting.task_metadata["queue_reason"]["code"] == "lane_capacity"
+        assert waiting.task_metadata["queue_reason"]["lane"] == "http_download"
+        json.dumps(waiting.task_metadata)
+        assert engine.get_task_lane_stats()["http_download"]["waiting_by_reason"] == {
+            "lane_capacity": 1,
+        }
+
+        # 同一任务再次入队只替换旧队列项，不会产生第二条队列项。
+        assert engine._enqueue_task_nowait(waiting, hold_wait_reason=True) is True
+        assert engine.queue.qsize() == 1
+        assert list(engine.queue._queue).count(waiting) == 1
+
+        engine.update_task_priority(waiting.id, 1)
+        assert engine.queue.qsize() == 1
+        assert list(engine.queue._queue).count(waiting) == 1
+
+        engine.set_task_lane_limits({"http_download": 2})
+        assert engine._task_lane_has_capacity(waiting) is True
+        engine._clear_task_lane_wait(waiting)
+        assert waiting.task_metadata["lane"] == "http_download"
+        assert "queue_reason" not in waiting.task_metadata
+        http_stats = engine.get_task_lane_stats()["http_download"]
+        assert http_stats["running"] == 1
+        assert http_stats["limit"] == 2
+        assert http_stats["pending"] == 1
+        assert http_stats["label"] == "HTTP 外链"
+        json.dumps(http_stats)
+
+    def test_normal_enqueue_clears_stale_lane_wait_reason(self):
+        """任务重新提交 / 重试入队后不能再显示成「在等上一个满通道」。"""
+        engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
+        active = Task(
+            task_type=TaskType.BAIDU_NETDISK_DOWNLOAD,
+            source_path="active",
+            status=TaskStatus.PROCESSING,
+        )
+        waiting = Task(task_type=TaskType.BAIDU_NETDISK_DOWNLOAD, source_path="waiting")
+        engine.tasks[active.id] = active
+        engine.tasks[waiting.id] = waiting
+        engine.processing.add(active.id)
+        engine._set_task_lane_wait(waiting, engine._task_lane_status(waiting))
+        assert "queue_reason" in waiting.task_metadata
+
+        assert engine._enqueue_task_nowait(waiting) is True
+
+        assert "queue_reason" not in waiting.task_metadata
+        assert waiting.task_metadata["lane"] == "baidu_netdisk"
+        json.dumps(waiting.task_metadata)
+
+    def test_lane_stats_ignore_stale_queue_entries_of_cancelled_tasks(self):
+        """已取消但还没被 worker 取走的队列项，不能算进等待数。"""
+        engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
+        cancelled = Task(task_type=TaskType.ASMR_SYNC_DOWNLOAD, source_path="cancelled")
+        pending = Task(task_type=TaskType.ASMR_SYNC_DOWNLOAD, source_path="pending")
+        for task in (cancelled, pending):
+            engine.tasks[task.id] = task
+            engine._enqueue_task_nowait(task)
+        cancelled.status = TaskStatus.CANCELLED
+
+        stats = engine.get_task_lane_stats()["asmr_sync"]
+
+        assert stats["pending"] == 1
+        assert stats["running"] == 0
+        # 已取消项残留的 queue_reason 不能被算成「正在等待通道」。
+        assert stats["waiting_by_reason"] == {}
+
+    def test_lane_stats_waiting_reason_is_scoped_per_lane(self):
+        """每个通道只报自己的等待原因；全局字典复制会让 HTTP 通道显示百度的等待计数。"""
+        engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
+        http_active = Task(task_type=TaskType.HTTP_DOWNLOAD, source_path="http-active", status=TaskStatus.PROCESSING)
+        http_waiting = Task(task_type=TaskType.HTTP_DOWNLOAD, source_path="http-waiting")
+        baidu_active = Task(task_type=TaskType.BAIDU_NETDISK_DOWNLOAD, source_path="baidu-active", status=TaskStatus.PROCESSING)
+        baidu_waiting = Task(task_type=TaskType.BAIDU_NETDISK_DOWNLOAD, source_path="baidu-waiting")
+        for task in (http_active, http_waiting, baidu_active, baidu_waiting):
+            engine.tasks[task.id] = task
+        engine.processing.update({http_active.id, baidu_active.id})
+        engine._set_task_lane_wait(http_waiting, engine._task_lane_status(http_waiting))
+        engine._set_task_lane_wait(baidu_waiting, engine._task_lane_status(baidu_waiting))
+        engine._enqueue_task_nowait(http_waiting, hold_wait_reason=True)
+        engine._enqueue_task_nowait(baidu_waiting, hold_wait_reason=True)
+
+        stats = engine.get_task_lane_stats()
+
+        assert stats["http_download"]["waiting_by_reason"] == {"lane_capacity": 1}
+        assert stats["baidu_netdisk"]["waiting_by_reason"] == {"lane_capacity": 1}
+        # ASMR / 处理通道没有等待项，必须是空字典而不是复制来的 {"lane_capacity": 2}。
+        assert stats["asmr_sync"]["waiting_by_reason"] == {}
+        assert stats["processing"]["waiting_by_reason"] == {}
+        json.dumps(stats)
+
+    def test_resume_after_pause_restores_priority_order(self):
+        """暂停后恢复的任务要按 queue_priority 插回队列，不能排到低优先级任务后面。"""
+        engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
+        blocked = Task(task_type=TaskType.AUTO_PROCESS, source_path="blocked", status=TaskStatus.PROCESSING)
+        engine.tasks[blocked.id] = blocked
+        engine.processing.add(blocked.id)
+        low = Task(task_type=TaskType.AUTO_PROCESS, source_path="low", metadata={"queue_priority": 500})
+        mid = Task(task_type=TaskType.AUTO_PROCESS, source_path="mid", metadata={"queue_priority": 300})
+        high = Task(task_type=TaskType.AUTO_PROCESS, source_path="high", metadata={"queue_priority": 1})
+        for task in (low, mid, high):
+            engine.tasks[task.id] = task
+            engine._enqueue_task_nowait(task)
+        # 高优先级任务此时被暂停（不在队列里），恢复后必须排到最前面。
+        engine._purge_queued_task(high.id)
+        engine.pause_task(high.id)
+        assert high.status == TaskStatus.PAUSED
+
+        engine.resume_task(high.id)
+
+        order = [task.id for task in list(engine.queue._queue)]
+        assert order == [high.id, mid.id, low.id]
+        assert high.status == TaskStatus.PENDING
+
+    @pytest.mark.parametrize(
+        "terminal_status",
+        [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED],
+    )
+    def test_terminal_tasks_release_only_their_own_lane(self, terminal_status):
+        engine = TaskEngine(max_concurrent=1, max_concurrent_downloads=1)
+        Task.set_global_event_hook(None)
+        http_task = Task(
+            task_type=TaskType.HTTP_DOWNLOAD,
+            source_path="http",
+            status=terminal_status,
+        )
+        baidu_task = Task(
+            task_type=TaskType.BAIDU_NETDISK_DOWNLOAD,
+            source_path="baidu",
+            status=TaskStatus.PROCESSING,
+        )
+        for task in (http_task, baidu_task):
+            engine.tasks[task.id] = task
+            engine.processing.add(task.id)
+
+        engine._release_non_running_slots()
+
+        assert http_task.id not in engine.processing
+        assert baidu_task.id in engine.processing
+        assert engine._task_lane_status(http_task)["has_capacity"] is True
+        assert engine._task_lane_status(baidu_task)["has_capacity"] is False
 
     def test_global_event_hook_ignores_unregistered_temporary_task(self, engine, monkeypatch):
         calls = []
@@ -512,7 +870,13 @@ class TestTaskEngine:
             )
         )
         db_session.commit()
-        monkeypatch.setattr(database_module, "SessionLocal", lambda: db_session)
+        # 生产代码会 db.close()；必须给它独立 Session（SAVEPOINT 加入外层事务），
+        # 不能把测试会话本体交出去，否则 re-query 时对象已脱离 Session。
+        monkeypatch.setattr(
+            database_module,
+            "SessionLocal",
+            _session_factory_on_test_transaction(db_session),
+        )
 
         retry_result = engine.retry_task(waiting_id)
 

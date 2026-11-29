@@ -3,6 +3,7 @@
 """
 import os
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,41 @@ def pytest_configure(config: "pytest.Config") -> None:
 engine = create_postgres_test_engine()
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+
+def savepoint_session_factory_for_test_transaction(db_session):
+    """给被测生产代码用的 Session 工厂：主测试线程走 SAVEPOINT，后台线程走独立连接。
+
+    生产代码（TaskEngine）会在 ``enqueue_task_center_item_snapshot`` 里把物化写入
+    丢到 ``ThreadPoolExecutor`` 后台线程；该线程调用同一个 SessionLocal。若工厂
+    无条件把连接绑到 ``db_session`` 的那条连接，后台线程就会在用例 teardown 之后
+    继续使用已关闭/回滚的连接，叠加 SAVEPOINT 时偶发
+    ``InvalidSavepointSpecification`` / ``InFailedSqlTransaction``，污染下一个
+    用例的 setup。
+
+    解决：
+    - 主测试线程（持有外层事务）：沿用 ``create_savepoint``，保证生产代码看到
+      用例刚写入的未提交数据、commit 只释放 SAVEPOINT（t9 修复的真实需求）；
+    - 其它线程：从引擎连接池取独立连接、真实 commit，绝不触碰测试连接。
+      后台物化写只用于旁路快照，不参与用例断言的可见性。
+    """
+    owner_ident = threading.get_ident()
+    test_connection = db_session.connection()
+    savepoint_factory = sessionmaker(
+        bind=test_connection,
+        autocommit=False,
+        autoflush=False,
+        join_transaction_mode="create_savepoint",
+    )
+    background_factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def factory(*args, **kwargs):
+        if threading.get_ident() == owner_ident:
+            return savepoint_factory(*args, **kwargs)
+        return background_factory(*args, **kwargs)
+
+    return factory
+
+
 def override_get_db():
     """覆盖数据库依赖"""
     try:
@@ -63,17 +99,28 @@ def db_engine():
 
 @pytest.fixture
 def db_session(db_engine):
-    """创建数据库会话"""
+    """创建数据库会话。
+
+    单连接 + 外层事务是 PascalCase 用例看到自身写入的必要隔离，但异常路径下
+    connection 可能处于 INERROR；退出时无条件 rollback/close，失败也绝不把脏连接
+    留给下一个用例，从而消除偶发 setup ERROR。
+    """
     truncate_all_tables(db_engine)
     connection = db_engine.connect()
     transaction = connection.begin()
     session = TestingSessionLocal(bind=connection)
-    
-    yield session
-    
-    session.close()
-    transaction.rollback()
-    connection.close()
+
+    try:
+        yield session
+    finally:
+        try:
+            session.close()
+        finally:
+            try:
+                if transaction.is_active:
+                    transaction.rollback()
+            finally:
+                connection.close()
 
 @pytest.fixture
 def client(db_session):

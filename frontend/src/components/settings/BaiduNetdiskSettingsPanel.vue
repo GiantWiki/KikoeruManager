@@ -16,6 +16,9 @@
               <AppDropdown v-model="config.baidu_netdisk.conflict_policy" :options="conflictPolicyOptions" class="settings-field-dd" />
             </SettingsFieldCard>
           </div>
+          <SettingsFieldCard label="同时运行任务数" hint="只限制百度网盘下载任务；与下载线程、全局文件并发分离，不会占用 ASMR 同步或 HTTP 外链任务通道。">
+            <SettingsNumberStepper v-model="config.baidu_netdisk.max_concurrent_tasks" :min="1" :max="5" />
+          </SettingsFieldCard>
           <div class="mini-grid two">
             <SettingsFieldCard label="下载线程数" hint="SVIP 建议 20，BaiduPCS-Go 支持范围 1~20。">
               <SettingsNumberStepper v-model="config.baidu_netdisk.max_parallel" :min="1" :max="20" />

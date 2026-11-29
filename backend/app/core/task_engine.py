@@ -551,11 +551,22 @@ def get_conflict_type_name(conflict_type: str) -> str:
 
 class TaskEngine:
     """任务引擎 - 管理任务队列和执行"""
-    _DOWNLOAD_TASK_TYPES = {
-        TaskType.ASMR_SYNC_DOWNLOAD,
-        TaskType.HTTP_DOWNLOAD,
-        TaskType.BAIDU_NETDISK_DOWNLOAD,
+    _TASK_LANE_BY_TYPE = {
+        TaskType.ASMR_SYNC_DOWNLOAD: "asmr_sync",
+        TaskType.HTTP_DOWNLOAD: "http_download",
+        TaskType.BAIDU_NETDISK_DOWNLOAD: "baidu_netdisk",
     }
+    _TASK_LANE_NAMES = ("processing", "asmr_sync", "http_download", "baidu_netdisk")
+    _TASK_LANE_LABELS = {
+        "processing": "处理",
+        "asmr_sync": "ASMR 同步",
+        "http_download": "HTTP 外链",
+        "baidu_netdisk": "百度网盘",
+    }
+    # 等待任务的排队原因落进 task_metadata["queue_reason"]，必须保持可 JSON 序列化，
+    # 供任务中心 / 下载工作台直接展示具体在等哪条通道。
+    QUEUE_REASON_LANE_CAPACITY = "lane_capacity"
+    _DOWNLOAD_TASK_TYPES = set(_TASK_LANE_BY_TYPE)
     _TERMINAL_OR_WAITING_STATUSES = {
         TaskStatus.COMPLETED.value,
         TaskStatus.FAILED.value,
@@ -571,14 +582,30 @@ class TaskEngine:
         self,
         max_concurrent: int = 2,
         max_concurrent_downloads: Optional[int] = None,
+        task_lane_limits: Optional[Dict[str, int]] = None,
     ):
-        self.max_concurrent = max_concurrent
-        self.max_concurrent_downloads = max(
+        legacy_download_limit = max(
             1,
             int(max_concurrent if max_concurrent_downloads is None else max_concurrent_downloads),
         )
+        configured_lane_limits = dict(task_lane_limits or {})
+        self.task_lane_limits = {
+            lane: max(
+                1,
+                int(configured_lane_limits.get(
+                    lane,
+                    max_concurrent if lane == "processing" else legacy_download_limit,
+                ) or 1),
+            )
+            for lane in self._TASK_LANE_NAMES
+        }
+        self.max_concurrent = self.task_lane_limits["processing"]
+        # 兼容旧构造参数与外部读取；它现在只代表 ASMR 任务通道，不再是共享上限。
+        self.max_concurrent_downloads = self.task_lane_limits["asmr_sync"]
         self.tasks: dict[str, Task] = {}
         self.queue: asyncio.Queue = asyncio.Queue()
+        # 通道满时 worker 不必按固定间隔反复轮转；槽位释放 / 上限热更新时置位唤醒。
+        self._capacity_event = asyncio.Event()
         self.processing: set[str] = set()
         self._processing_rjcodes: set[str] = set()  # 正在处理的RJ号集合，防止并发重复处理
         self._shutdown = False
@@ -679,40 +706,216 @@ class TaskEngine:
         except Exception:
             logger.debug("[Redis] 写入任务运行态失败: task_id=%s", getattr(task, "id", ""), exc_info=True)
 
+    def _notify_capacity_changed(self) -> None:
+        """唤醒可能正在等待通道槽位的 worker。"""
+        event = getattr(self, "_capacity_event", None)
+        if event is not None:
+            event.set()
+
+    async def _wait_capacity_released(self, *, timeout: float) -> None:
+        """等待某个通道释放槽位或上限被热更新；超时即返回，由调用方复查。"""
+        event = getattr(self, "_capacity_event", None)
+        if event is None:
+            await asyncio.sleep(min(timeout, 0.2))
+            return
+        event.clear()
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
     def set_max_concurrent(self, max_concurrent: int):
-        """动态更新非下载任务最大并发数。"""
-        max_concurrent = max(1, int(max_concurrent))
-        if self.max_concurrent != max_concurrent:
-            logger.info(f"更新任务引擎最大并发数: {self.max_concurrent} -> {max_concurrent}")
-            self.max_concurrent = max_concurrent
+        """动态更新处理任务最大并发数。"""
+        self.set_task_lane_limits({"processing": max_concurrent})
 
     def set_max_concurrent_downloads(self, max_concurrent_downloads: int):
-        """动态更新下载任务最大并发数。"""
-        max_concurrent_downloads = max(1, int(max_concurrent_downloads))
-        if self.max_concurrent_downloads != max_concurrent_downloads:
-            logger.info(
-                "更新任务引擎下载并发数: %s -> %s",
-                self.max_concurrent_downloads,
-                max_concurrent_downloads,
-            )
-            self.max_concurrent_downloads = max_concurrent_downloads
+        """兼容旧接口：只更新 ASMR 任务通道，不再控制 HTTP / 百度任务。"""
+        self.set_task_lane_limits({"asmr_sync": max_concurrent_downloads})
+
+    def set_task_lane_limits(self, lane_limits: Dict[str, int]):
+        """热更新各任务通道上限；运行中的任务不被取消，超额部分自然等待释放。"""
+        for lane, raw_limit in dict(lane_limits or {}).items():
+            if lane not in self._TASK_LANE_NAMES:
+                raise ValueError(f"未知任务通道: {lane}")
+            limit = max(1, int(raw_limit or 1))
+            previous = self.task_lane_limits[lane]
+            self.task_lane_limits[lane] = limit
+            if previous != limit:
+                logger.info("更新任务通道并发数: lane=%s %s -> %s", lane, previous, limit)
+        self.max_concurrent = self.task_lane_limits["processing"]
+        self.max_concurrent_downloads = self.task_lane_limits["asmr_sync"]
+        # 上限放宽后要立刻唤醒因「通道已满」被挡在队列里的任务。
+        self._notify_capacity_changed()
 
     @classmethod
     def _is_download_task(cls, task: Task) -> bool:
         return task.type in cls._DOWNLOAD_TASK_TYPES
 
-    def _processing_lane_count(self, *, download: bool) -> int:
-        count = 0
-        for task_id in self.processing:
-            task = self.tasks.get(task_id)
-            if task is not None and self._is_download_task(task) == download:
-                count += 1
-        return count
+    @classmethod
+    def _pop_stale_queue_reason(cls, task: Task, *, keep_lane: bool = True) -> bool:
+        """清掉已不成立的排队原因，返回是否真的改动了 metadata。
+
+        ``lane_capacity`` 只在进程内轮转语义下成立；任务一旦出队离开 pending，
+        旧的「通道已满」如果残留，就会把已启动/已结束的任务显示成等待中。
+        """
+        metadata = dict(task.task_metadata or {})
+        reason = metadata.get("queue_reason")
+        if not isinstance(reason, dict) or reason.get("code") != cls.QUEUE_REASON_LANE_CAPACITY:
+            return False
+        metadata.pop("queue_reason", None)
+        if keep_lane:
+            metadata["lane"] = cls._task_lane(task)
+        else:
+            metadata.pop("lane", None)
+        task.task_metadata = metadata
+        return True
+
+    @classmethod
+    def _task_lane(cls, task: Task) -> str:
+        task_type = getattr(task.type, "value", task.type)
+        for candidate, lane in cls._TASK_LANE_BY_TYPE.items():
+            if task.type == candidate or task_type == candidate.value:
+                return lane
+        return "processing"
+
+    def _processing_lane_count(
+        self,
+        *,
+        download: Optional[bool] = None,
+        lane: Optional[str] = None,
+    ) -> int:
+        # 保留 download 参数兼容既有内部测试；新调度一律按具体 lane 统计。
+        if lane is None:
+            if download is None:
+                raise ValueError("必须指定任务通道")
+            selected_lanes = (
+                set(self._TASK_LANE_BY_TYPE.values()) if download else {"processing"}
+            )
+        else:
+            if lane not in self._TASK_LANE_NAMES:
+                raise ValueError(f"未知任务通道: {lane}")
+            selected_lanes = {lane}
+        return sum(
+            1
+            for task_id in self.processing
+            if (task := self.tasks.get(task_id)) is not None
+            and self._task_lane(task) in selected_lanes
+        )
+
+    def _task_lane_status(self, task: Task) -> Dict[str, Any]:
+        lane = self._task_lane(task)
+        running = self._processing_lane_count(lane=lane)
+        limit = self.task_lane_limits[lane]
+        return {
+            "lane": lane,
+            "running": running,
+            "limit": limit,
+            "has_capacity": running < limit,
+        }
+
+    def get_task_lane_stats(self) -> Dict[str, Dict[str, Any]]:
+        """返回可直接 JSON 序列化的各通道运行 / 等待统计。
+
+        等待数按任务状态统计而不是读 ``asyncio.Queue`` 的私有内部列表：
+        已取消但尚未被 worker 取走的陈旧队列项不能算进「等待中」。
+        """
+        pending: Dict[str, int] = {lane: 0 for lane in self._TASK_LANE_NAMES}
+        waiting_by_reason: Dict[str, Dict[str, int]] = {lane: {} for lane in self._TASK_LANE_NAMES}
+        for task in list(self.tasks.values()):
+            if task.status != TaskStatus.PENDING or str(task.id) in self.processing:
+                continue
+            lane = self._task_lane(task)
+            pending[lane] += 1
+            reason = (task.task_metadata or {}).get("queue_reason")
+            code = str(reason.get("code") or "") if isinstance(reason, dict) else ""
+            if code:
+                waiting_by_reason[lane][code] = waiting_by_reason[lane].get(code, 0) + 1
+        return {
+            lane: {
+                "label": self._TASK_LANE_LABELS[lane],
+                "running": self._processing_lane_count(lane=lane),
+                "limit": self.task_lane_limits[lane],
+                "pending": pending[lane],
+                "queued": pending[lane],
+                # 每个通道只统计自己的等待原因，不能把全局字典复制进所有通道：
+                # 否则 HTTP 通道会显示「百度在等」的计数，前端按通道渲染就串了。
+                "waiting_by_reason": dict(waiting_by_reason[lane]),
+            }
+            for lane in self._TASK_LANE_NAMES
+        }
 
     def _task_lane_has_capacity(self, task: Task) -> bool:
-        download = self._is_download_task(task)
-        limit = self.max_concurrent_downloads if download else self.max_concurrent
-        return self._processing_lane_count(download=download) < limit
+        return bool(self._task_lane_status(task)["has_capacity"])
+
+    def _set_task_lane_wait(self, task: Task, status: Dict[str, Any]) -> None:
+        lane = str(status["lane"])
+        running = int(status["running"])
+        limit = int(status["limit"])
+        label = self._TASK_LANE_LABELS[lane]
+        queue_reason = {
+            "code": self.QUEUE_REASON_LANE_CAPACITY,
+            "lane": lane,
+            "running": running,
+            "limit": limit,
+            "message": f"{label}任务通道已满，等待空闲槽位（{running}/{limit}）",
+        }
+        metadata = dict(task.task_metadata or {})
+        if metadata.get("lane") == lane and metadata.get("queue_reason") == queue_reason:
+            return
+        metadata["lane"] = lane
+        metadata["queue_reason"] = queue_reason
+        task.task_metadata = metadata
+        with task._set_state_silent():
+            task.current_step = queue_reason["message"]
+        task.touch_metadata("queue_wait")
+
+    def _clear_task_lane_wait(self, task: Task, *, notify: bool = True) -> None:
+        metadata = dict(task.task_metadata or {})
+        had_wait = "queue_reason" in metadata
+        metadata["lane"] = self._task_lane(task)
+        metadata.pop("queue_reason", None)
+        if had_wait and notify:
+            # 队列入口钩子可能已被同一状态同步清过一次，这里只补发一次事件，
+            # 不能因为 metadata 已相等就静默跳过通知。
+            task.task_metadata = metadata
+            task.touch_metadata("queue_admitted")
+            return
+        if metadata == (task.task_metadata or {}):
+            return
+        task.task_metadata = metadata
+
+    def _enqueue_task_nowait(self, task: Task, *, hold_wait_reason: bool = False) -> bool:
+        """无阻塞入队：同一任务最终只保留一条队列项，重复条目已存在于队列时直接复用。
+
+        正常提交/重试入队说明任务重新变成「可以运行」，必须清掉旧的通道等待原因，
+        否则任务中心会把刚重新排队的任务显示成仍在等上一个满通道。worker 因通道
+        已满而轮转回来的任务用 ``hold_wait_reason=True``，保留刚写入的 queue_reason。
+        """
+        task_id = str(task.id)
+        if task_id in self.processing:
+            return False
+        if not hold_wait_reason:
+            self._pop_stale_queue_reason(task)
+        self._purge_queued_task(task_id)
+        self.queue.put_nowait(task)
+        return True
+
+    def _purge_queued_task(self, task_id: str) -> bool:
+        """把某任务从队列里移除；不在队列中返回 False。"""
+        pending: list[Task] = []
+        dropped = False
+        while True:
+            try:
+                queued_task = self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if str(queued_task.id) == task_id:
+                dropped = True
+                continue
+            pending.append(queued_task)
+        for queued_task in pending:
+            self.queue.put_nowait(queued_task)
+        return dropped
 
     @staticmethod
     async def _abort_precheck(precheck_task: Optional[asyncio.Task]) -> None:
@@ -856,6 +1059,9 @@ class TaskEngine:
             task = self.tasks.get(task_id)
             if task is None or task.status in releasable_statuses:
                 self.processing.discard(task_id)
+                self._notify_capacity_changed()
+                if task is not None:
+                    self._clear_task_lane_wait(task)
                 if task and task.rjcode:
                     self.unmark_rjcode_processing(task.rjcode)
                 logger.info(
@@ -976,7 +1182,7 @@ class TaskEngine:
         self.tasks[task.id] = task
         # 先入持久化快照再入执行队列；崩溃恢复时至少有明确的 pending 状态。
         await asyncio.to_thread(self.persist_task_snapshot, task)
-        await self.queue.put(task)
+        self._enqueue_task_nowait(task)
         self._emit_task_center_event(task, reason="submitted", schedule_snapshot=False)
         rjcode = self._extract_rjcode_from_path_tail(task.source_path) or "未知"
         source_path = str(task.source_path or "").rstrip("\\/")
@@ -999,7 +1205,10 @@ class TaskEngine:
                 pending.append(self.queue.get_nowait())
             except asyncio.QueueEmpty:
                 break
-        for task in sorted(pending, key=self._task_queue_priority):
+        unique: dict[str, Task] = {}
+        for task in pending:
+            unique.setdefault(str(task.id), task)
+        for task in sorted(unique.values(), key=self._task_queue_priority):
             self.queue.put_nowait(task)
 
     def update_task_priority(self, task_id: str, queue_priority: int) -> bool:
@@ -1060,6 +1269,11 @@ class TaskEngine:
                 "business_key": metadata.get("business_key") or metadata.get("rjcode") or task.id,
             }
         )
+        lane = self._task_lane(task)
+        if (task.task_metadata or {}).get("lane") != lane:
+            next_metadata = dict(task.task_metadata or {})
+            next_metadata["lane"] = lane
+            task.task_metadata = next_metadata
 
     def _should_skip_conflict_retry_precheck(self, task: Task) -> bool:
         """问题作品页发起的处理任务不再重复跑解压前预检 / 重复预检。"""
@@ -1475,8 +1689,8 @@ class TaskEngine:
                         task.started_at = None
                         task.completed_at = None
                         task._pause_event.set()
-                    self.queue.put_nowait(task)
-                    queued_count += 1
+                    if self._enqueue_task_nowait(task):
+                        queued_count += 1
                     task.mark_changed("restart_recovered")
                 if not has_explicit_restore_contract:
                     legacy_loaded_count += 1
@@ -2460,9 +2674,7 @@ class TaskEngine:
             task.reset_for_rerun("等待重新上传")
             self._ensure_task_context(task)
 
-            queued_ids = {getattr(queued_task, "id", "") for queued_task in list(getattr(self.queue, "_queue", []))}
-            if task.id not in queued_ids:
-                await self.queue.put(task)
+            self._enqueue_task_nowait(task)
             revived.append(task.id)
 
         if revived:
@@ -2976,6 +3188,8 @@ class TaskEngine:
         from .metadata_service import MetadataService
         from .rename_service import RenameService
         from .classifier import InventoryEmptyShellChangedError, SmartClassifier
+        # 任务已真正开跑，任何残留的「通道已满」等待原因都必须撤掉。
+        self._clear_task_lane_wait(task, notify=False)
         
         inferred_rjcode = self._extract_rjcode(str((task.task_metadata or {}).get('inferred_rjcode') or '')) or str((task.task_metadata or {}).get('inferred_rjcode') or '').strip().upper()
         task_metadata_rjcode = self._get_effective_rjcode(task)
@@ -4361,6 +4575,14 @@ class TaskEngine:
             except Exception:
                 logger.warning("[任务持久化] 写入最终任务快照失败: task_id=%s", task.id, exc_info=True)
     
+    def _queued_pending_count(self) -> int:
+        """当前队列项数量。
+
+        ``asyncio.Queue.qsize()`` 是官方 API 且与 ``_queue`` 相同，但它是线程内非原子读取；
+        worker 处在事件循环里同步调用，语义与直接读私有列表一致且不依赖私有属性。
+        """
+        return self.queue.qsize()
+
     async def _worker(self):
         """工作线程"""
         while not self._shutdown:
@@ -4368,19 +4590,28 @@ class TaskEngine:
                 self._release_non_running_slots()
                 task = await asyncio.wait_for(self.queue.get(), timeout=1.0)
                 if task.status != TaskStatus.PENDING:
+                    self._clear_task_lane_wait(task)
                     logger.info(
                         "跳过非待处理队列项，避免占用并发槽: task_id=%s status=%s",
                         task.id,
                         task.status,
                     )
                     continue
-                if not self._task_lane_has_capacity(task):
-                    # 当前通道已满时轮转队列，避免解压任务占满处理槽后阻塞下载任务。
-                    await self.queue.put(task)
-                    await asyncio.sleep(0.05)
+                lane_status = self._task_lane_status(task)
+                if not lane_status["has_capacity"]:
+                    # 只轮转当前 lane 的队列项；其它 lane 持续独立准入。
+                    self._set_task_lane_wait(task, lane_status)
+                    self._enqueue_task_nowait(task, hold_wait_reason=True)
+                    if self._queued_pending_count() <= 1:
+                        # 队列里只剩被挡回的这一项时，继续短间隔轮转只会空转；
+                        # 等到有槽位释放被唤醒再试。
+                        await self._wait_capacity_released(timeout=1.0)
+                    else:
+                        await asyncio.sleep(0.02)
                     continue
+                self._clear_task_lane_wait(task)
                 self.processing.add(task.id)
-                
+
                 # 创建任务处理协程
                 asyncio.create_task(self._process_task(task))
                 
@@ -4922,7 +5153,7 @@ class TaskEngine:
                 with task._set_state_silent():
                     task.status = TaskStatus.PENDING
                     task.current_step = "等待重试"
-                await self.queue.put(task)
+                self._enqueue_task_nowait(task)
                 task.mark_changed("submitted")
                 retry_count += 1
 
@@ -4971,7 +5202,7 @@ class TaskEngine:
             task._pause_event.set()
         self.processing.discard(task.id)
         self._ensure_task_context(task)
-        await self.queue.put(task)
+        self._enqueue_task_nowait(task)
         task.mark_changed("dlsite_network_retry")
         logger.info(
             "DLsite 网络暂停任务已复用原任务重新入队: task_id=%s output=%s",
@@ -4996,7 +5227,7 @@ class TaskEngine:
                 with task._set_state_silent():
                     task.status = TaskStatus.PENDING
                     task.current_step = "等待重试"
-                asyncio.create_task(self.queue.put(task))
+                self._enqueue_task_nowait(task)
                 task.mark_changed("submitted")
                 logger.info(f"[重试] 任务 {task_id} ({task.rjcode}) 已加入重试队列")
                 return {
@@ -5078,7 +5309,7 @@ class TaskEngine:
                     task.current_step = "手动重试"
                 self._ensure_task_context(task)
                 self.tasks[task.id] = task
-                asyncio.create_task(self.queue.put(task))
+                self._enqueue_task_nowait(task)
                 task.mark_changed("submitted")
                 logger.info(f"[重试] 任务 {task_id} ({wt.rjcode}) 从数据库加载并加入队列")
                 return {
@@ -5141,7 +5372,7 @@ class TaskEngine:
             self.unmark_rjcode_processing(task.rjcode)
         task.reset_for_rerun("等待重新抓取字幕")
         self._ensure_task_context(task)
-        await self.queue.put(task)
+        self._enqueue_task_nowait(task)
         task.mark_changed("submitted")
         logger.info("RJ 字幕任务已重新入队: %s", task.id)
         return task
@@ -5149,7 +5380,9 @@ class TaskEngine:
     def pause_task(self, task_id: str):
         """暂停任务"""
         if task_id in self.tasks:
-            self.tasks[task_id].pause()
+            task = self.tasks[task_id]
+            self._clear_task_lane_wait(task, notify=False)
+            task.pause()
     
     def resume_task(self, task_id: str):
         """恢复任务"""
@@ -5164,22 +5397,7 @@ class TaskEngine:
                 with task._set_state_silent():
                     task.status = TaskStatus.PENDING
                     task._pause_event.set()
-                pending: list[Task] = []
-                already_queued = False
-                while True:
-                    try:
-                        queued_task = self.queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    if queued_task.id == task.id:
-                        already_queued = True
-                    pending.append(queued_task)
-                if task.id in self.processing:
-                    already_queued = True
-                if not already_queued:
-                    pending.append(task)
-                for queued_task in sorted(pending, key=self._task_queue_priority):
-                    self.queue.put_nowait(queued_task)
+                self._requeue_after_resume(task)
                 task.mark_changed("submitted")
                 return
             if task.status == TaskStatus.PAUSED and metadata.get("pause_origin_status") == TaskStatus.PENDING.value:
@@ -5188,31 +5406,39 @@ class TaskEngine:
                 with task._set_state_silent():
                     task.status = TaskStatus.PENDING
                     task._pause_event.set()
-                pending: list[Task] = []
-                already_queued = False
-                while True:
-                    try:
-                        queued_task = self.queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    if queued_task.id == task.id:
-                        already_queued = True
-                    pending.append(queued_task)
-                if not already_queued:
-                    pending.append(task)
-                for queued_task in sorted(pending, key=self._task_queue_priority):
-                    self.queue.put_nowait(queued_task)
+                self._requeue_after_resume(task)
                 task.mark_changed("submitted")
             else:
                 metadata.pop("pause_origin_status", None)
                 task.task_metadata = metadata
                 task.resume()
+
+    def _requeue_after_resume(self, task: Task) -> None:
+        """把恢复执行的任务放回队列，并保持整条队列仍按优先级排序。
+
+        ``_purge_queued_task`` 只摘掉同一任务的旧队列项并保留其它项的原本顺序；
+        恢复后的任务再按 ``_task_queue_priority`` 插回正确位置。旧实现依赖整体重排
+        才能保证顺序，这里显式重排一次，语义与暂停恢复一致、排序可预期。
+        """
+        self._purge_queued_task(task.id)
+        if task.id in self.processing:
+            return
+        rest: list[Task] = []
+        while True:
+            try:
+                rest.append(self.queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        rest.append(task)
+        for queued_task in sorted(rest, key=self._task_queue_priority):
+            self.queue.put_nowait(queued_task)
     
     def cancel_task(self, task_id: str):
         """取消任务"""
         if task_id in self.tasks:
             task = self.tasks[task_id]
             should_log_immediately = task.status == TaskStatus.PENDING and task_id not in self.processing
+            self._clear_task_lane_wait(task, notify=False)
             task.cancel()
             archive_job_id = str((task.task_metadata or {}).get("archive_queue_id") or "").strip()
             if archive_job_id:
@@ -5265,6 +5491,7 @@ class TaskEngine:
 
         self.tasks.pop(task_id, None)
         self.processing.discard(task_id)
+        self._notify_capacity_changed()
         if task.rjcode:
             self._processing_rjcodes.discard(task.rjcode)
         if task.type == TaskType.HTTP_DOWNLOAD:
@@ -5301,6 +5528,7 @@ class TaskEngine:
                     TaskStatus.PAUSED,
                 }:
                     self.processing.discard(task.id)
+                    self._clear_task_lane_wait(task, notify=False)
                     if task.rjcode:
                         self.unmark_rjcode_processing(task.rjcode)
             logger.info(f"任务 {task_id} 状态更新为: {status.value}")
@@ -8958,14 +9186,18 @@ def get_task_engine() -> TaskEngine:
     global _task_engine
     from ..config.settings import get_config
     config = get_config()
-    # 本仓库采用 1716223 的下载/处理双通道并发：下载任务独占
-    # max_concurrent_downloads 通道，处理通道无需为 ASMR 并发预留上限。
+    # 任务级并发按服务拆分；max_concurrent_downloads 仍只负责各下载器内部的文件并发。
     configured_max_workers = max(1, int(config.processing.max_workers))
-    configured_max_downloads = max(1, int(config.asmr_sync.max_concurrent_downloads))
+    configured_task_lane_limits = {
+        "processing": configured_max_workers,
+        "asmr_sync": max(1, int(getattr(config.asmr_sync, "max_concurrent_tasks", 1) or 1)),
+        "http_download": max(1, int(getattr(getattr(config, "http_downloader", None), "max_concurrent_tasks", 1) or 1)),
+        "baidu_netdisk": max(1, int(getattr(getattr(config, "baidu_netdisk", None), "max_concurrent_tasks", 1) or 1)),
+    }
     if _task_engine is None:
         _task_engine = TaskEngine(
             max_concurrent=configured_max_workers,
-            max_concurrent_downloads=configured_max_downloads,
+            task_lane_limits=configured_task_lane_limits,
         )
         # 启动时清理上次服务重启前残留的"正在处理中"临时冲突记录
         try:
@@ -8990,6 +9222,5 @@ def get_task_engine() -> TaskEngine:
         except Exception as e:
             logger.warning(f"[启动清理] 清理残留冲突记录时出错: {e}")
     else:
-        _task_engine.set_max_concurrent(configured_max_workers)
-        _task_engine.set_max_concurrent_downloads(configured_max_downloads)
+        _task_engine.set_task_lane_limits(configured_task_lane_limits)
     return _task_engine

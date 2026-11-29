@@ -65,8 +65,12 @@
             </AppDropdown>
           </SettingsFieldCard>
 
+          <SettingsFieldCard label="同时运行任务数" hint="只限制 HTTP 外链任务；所有 HTTP 任务仍共享下方文件并发，且不会占用 ASMR 同步或百度网盘任务通道。">
+            <SettingsNumberStepper v-model="config.http_downloader.max_concurrent_tasks" :min="1" :max="16" />
+          </SettingsFieldCard>
+
           <div class="mini-grid three">
-            <SettingsFieldCard label="并发下载">
+            <SettingsFieldCard label="全局文件并发" hint="所有 HTTP 外链任务合计的文件下载并发，仍受 network_download 安全预算约束。">
               <SettingsNumberStepper v-model="config.http_downloader.max_concurrent_downloads" :min="1" :max="16" />
             </SettingsFieldCard>
             <SettingsFieldCard label="分片数">

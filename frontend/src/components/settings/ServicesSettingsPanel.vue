@@ -156,7 +156,10 @@
         <div class="card-title">ASMR 同步下载</div>
         <div class="field-stack">
           <SettingsToggleRow v-model="config.asmr_sync.enabled" title="启用 ASMR 同步" subtitle="允许从 asmr.one 拉音频与字幕。" />
-          <div class="mini-grid two">
+          <div class="mini-grid three">
+            <SettingsFieldCard label="同时运行任务数" hint="只限制 ASMR 同步任务；与文件并发分离，不占用 HTTP 外链或百度网盘任务通道。">
+              <SettingsNumberStepper v-model="config.asmr_sync.max_concurrent_tasks" :min="1" :max="10" />
+            </SettingsFieldCard>
             <SettingsFieldCard label="全局文件并发下载数" hint="所有 RJ 合计最多同时下载这些文件，优先填满较早进入队列的 RJ。">
               <SettingsNumberStepper v-model="config.asmr_sync.max_concurrent_downloads" :min="1" :max="10" />
             </SettingsFieldCard>

@@ -321,7 +321,8 @@ class ASMRSyncConfig(BaseModel):
     """ASMR 同步下载配置"""
     enabled: bool = True
     api_base_url: str = "https://api.asmr-200.com/api"
-    max_concurrent_downloads: int = 3
+    max_concurrent_tasks: int = 1  # ASMR 同步任务级并发；与文件下载并发分离
+    max_concurrent_downloads: int = 3  # 所有 ASMR 任务合计的文件级并发
     http_proxy: Optional[str] = None
     retry_interval_hours: float = 1.0# 重试间隔（小时）
     max_retry_count: int = 10  # 最大重试次数
@@ -378,7 +379,8 @@ class HttpDownloaderConfig(BaseModel):
     aria2_path: str = "aria2c"
     proxy_url: str = ""
     proxy_platforms: List[str] = Field(default_factory=lambda: ["http", "gofile", "transferit", "onedrive", "google_drive", "pikpak"])
-    max_concurrent_downloads: int = 3
+    max_concurrent_tasks: int = 1  # HTTP 外链任务级并发；独立于 ASMR / 百度
+    max_concurrent_downloads: int = 3  # HTTP 下载器全局文件级并发
     split: int = 8
     max_connection_per_server: int = 8
     min_split_size: str = "1M"
@@ -437,6 +439,7 @@ class BaiduNetdiskConfig(BaseModel):
     config_dir: str = ""
     share_code_separator: str = "----"
     cookie: str = ""
+    max_concurrent_tasks: int = 1  # 百度下载任务级并发；独立于 ASMR / HTTP
     max_parallel: int = 20
     max_download_load: int = 5
     transfer_max_concurrency: int = 1

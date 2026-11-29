@@ -168,6 +168,7 @@ kikoeru_server:
 asmr_sync:
   enabled: false
   api_base_url: https://api.asmr-200.com/api
+  max_concurrent_tasks: 1
   max_concurrent_downloads: 3
   http_proxy: ''
   retry_interval_hours: 1.0
@@ -237,7 +238,10 @@ normal_process_sync_subtitle: true
 normal_process_rename: true
 normal_process_classify: true
 normal_process_move_subtitle: true
+http_downloader:
+  max_concurrent_tasks: 1
 baidu_netdisk:
+  max_concurrent_tasks: 1
   transfer_max_concurrency: 1
   transfer_retry_count: 4
   low_speed_refresh_enabled: true

@@ -228,6 +228,7 @@ export const defaultConfig = {
   asmr_sync: {
     enabled: true,
     api_base_url: 'https://api.asmr-200.com/api',
+    max_concurrent_tasks: 1,
     max_concurrent_downloads: 3,
     http_proxy: '',
     retry_interval_hours: 1.0,
@@ -254,6 +255,7 @@ export const defaultConfig = {
     aria2_path: 'aria2c',
     proxy_url: '',
     proxy_platforms: ['http', 'gofile', 'transferit', 'onedrive', 'google_drive', 'pikpak'],
+    max_concurrent_tasks: 1,
     max_concurrent_downloads: 3,
     split: 8,
     max_connection_per_server: 8,
@@ -301,6 +303,7 @@ export const defaultConfig = {
     config_dir: '',
     share_code_separator: '----',
     cookie: '',
+    max_concurrent_tasks: 1,
     max_parallel: 20,
     max_download_load: 5,
     conflict_policy: 'resume',
@@ -647,7 +650,7 @@ function hydrateConfig(data = {}) {
   return next
 }
 
-function serializeConfig(config) {
+export function serializeConfig(config) {
   const payload = deepClone(config)
   payload.storage.synology_profiles = (payload.storage.synology_profiles || [])
     .map((profile, index) => sanitizeSynologyProfileForSave(profile, index + 1))
@@ -709,6 +712,9 @@ function serializeConfig(config) {
   }
   serialized.http_downloader.google_drive_account_cached_at = Number(serialized.http_downloader.google_drive_account_cached_at || 0)
   serialized.http_downloader.google_drive_oauth_expired = Boolean(serialized.http_downloader.google_drive_oauth_expired)
+  serialized.asmr_sync.max_concurrent_tasks = clampNumber(serialized.asmr_sync.max_concurrent_tasks, 1, 1, 10)
+  serialized.http_downloader.max_concurrent_tasks = clampNumber(serialized.http_downloader.max_concurrent_tasks, 1, 1, 16)
+  serialized.baidu_netdisk.max_concurrent_tasks = clampNumber(serialized.baidu_netdisk.max_concurrent_tasks, 1, 1, 5)
   serialized.baidu_netdisk.account_cached_at = Number(serialized.baidu_netdisk.account_cached_at || 0)
   serialized.baidu_netdisk.vip_type = Number(serialized.baidu_netdisk.vip_type || 0)
   serialized.baidu_netdisk.vip_expire_at = Number(serialized.baidu_netdisk.vip_expire_at || 0)
