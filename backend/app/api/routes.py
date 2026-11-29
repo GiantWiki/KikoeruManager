@@ -10,7 +10,7 @@ from starlette.staticfiles import NotModifiedResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, case, desc, func, or_, text
 from pydantic import BaseModel, Field, field_validator
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
 import asyncio
 import base64
@@ -28,7 +28,7 @@ import os
 import secrets
 import sys
 import time
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit
 import html
 from pathlib import Path, PurePosixPath
 import re
@@ -19528,6 +19528,290 @@ class LocalUploadStartRequest(BaseModel):
     circle_name: str = ""
 
 
+# 任务详情对外暴露的「原始分享链接」白名单：只保留用户当初粘贴进来的分享入口，
+# 明确排除 Cookie / token / 签名直链 / raw preview / 解压密码。
+# 依据是 metadata["urls"]——它是创建任务时由 payload 规范化的输入，
+# 而解析后的签名直链只落在 metadata["resolved_urls"]，永不进入本字段。
+_SOURCE_URLS_MAX_ITEMS = 20
+_SOURCE_URLS_MAX_LENGTH = 2048
+_SOURCE_URL_SECRET_QUERY_KEYS = (
+    "pwd",
+    "password",
+    "passcode",
+    "pass_code",
+    "code",
+    "token",
+    "access_token",
+    "refresh_token",
+    "sign",
+    "signature",
+    "expires",
+    "auth",
+    "key",
+    "secret",
+    "session",
+    "ticket",
+    "cookie",
+    "bdstoken",
+    "randsk",
+)
+_SOURCE_URL_SECRET_QUERY_KEY_SET = frozenset(_SOURCE_URL_SECRET_QUERY_KEYS)
+
+# ---------------------------------------------------------------------------
+# 「展示脱敏」与「回填可用」必须分开：
+#
+# - 展示路径（source_urls）：跟着任务状态每次轮询回传、前端自动渲染、可复制，
+#   所以一律剥离提取码 / token / 签名参数，绝不让敏感项进 DOM。
+# - 回填路径（_build_refill_source_urls，只在用户显式点「重新填入下载输入框」
+#   时通过单独端点 POST /api/download/tasks/{id}/refill-source-urls 取一次）：
+#   目标是产出「能再次预览」的完整分享输入。百度网盘分享的提取码是用户自己的
+#   分享口令，不是服务端凭据；把它剥掉就等于让用户回填后必然预览失败。
+#   因此这里对百度分享做分级：
+#     * 保留：提取码（pwd 及其同义词）与分享标识（surl / shareid / uk），
+#       这些本来就在用户粘贴的分享链接里，属于用户自有的分享入口；
+#     * 继续剥离：token / sign / expires / randsk / bdstoken / secret /
+#       cookie / session / ticket / key 等真实凭据，以及 URL 内嵌账号密码。
+#   非百度平台不做任何放宽：走与展示路径完全相同的清洗链，输出逐字节一致。
+# ---------------------------------------------------------------------------
+_BAIDU_SHARE_HOST_SUFFIXES = ("pan.baidu.com", "yun.baidu.com", "eyun.baidu.com")
+_REFILL_BAIDU_KEEP_QUERY_KEYS = frozenset({
+    "pwd",
+    "password",
+    "passcode",
+    "pass_code",
+    "code",
+    "surl",
+    "shareid",
+    "uk",
+    "share_id",
+})
+# 回填路径要剥离的仍然是「真实敏感项」：从通用黑名单里扣掉百度分享自有的键。
+_REFILL_STRIP_QUERY_KEYS = tuple(
+    key for key in _SOURCE_URL_SECRET_QUERY_KEYS
+    if key not in _REFILL_BAIDU_KEEP_QUERY_KEYS
+)
+_REFILL_STRIP_QUERY_KEY_SET = frozenset(_REFILL_STRIP_QUERY_KEYS)
+
+
+def _is_baidu_share_url(value: str) -> bool:
+    """只认百度网盘的分享入口；伪造后缀等 lookalike 域名一律不放宽。
+
+    整个判定包在异常保护里：``urlparse`` 对畸形 IPv6 会抛 ``ValueError``，
+    ``hostname`` 在部分版本上同样可能抛；任何解析失败都必须退化成
+    "不是百度分享"（= 继续走完整剥离链），既不 500 也不放宽域名校验。
+    """
+    try:
+        parsed = urlparse(str(value or "").strip())
+        hostname = str(parsed.hostname or "").lower()
+    except (ValueError, TypeError, AttributeError):
+        return False
+    if not hostname:
+        return False
+    if not any(
+        hostname == suffix or hostname.endswith(f".{suffix}")
+        for suffix in _BAIDU_SHARE_HOST_SUFFIXES
+    ):
+        return False
+    path = str(parsed.path or "")
+    if re.search(r"/s/[A-Za-z0-9_-]+", path) or path.rstrip("/").endswith("/share/init"):
+        return True
+    return bool(
+        re.search(r"(?i)(?:^|[?&#])(?:surl|shareid|share_id)=", str(parsed.query or ""))
+    )
+
+
+def _strip_userinfo_by_regex(value: str) -> str:
+    """不依赖 urllib 的兜底：直接抹掉 netloc 里的 ``user:pass@`` 段。"""
+    return re.sub(r"//[^/@]*@", "//", str(value or ""))
+
+
+def _strip_source_url_userinfo(value: str) -> str:
+    """去掉 URL 内嵌的账号密码段（``user:pass@host``），回填路径同样不能带出去。
+
+    ``parsed.port`` 在尝试范围之外会让畸形端口（``:99999`` / ``:bad``）
+    直接抛 ``ValueError``，把整个端点打成 500。这里把端口读取也纳入保护：
+    读不出来就退回纯正则剥离，凭据照样不见，链接本身也不会被莫名丢掉。
+    """
+    text = str(value or "").strip()
+    if not text or "@" not in text:
+        return text
+    try:
+        parsed = urlparse(text)
+        if not parsed.username and not parsed.password:
+            return text
+        host = str(parsed.hostname or "")
+        try:
+            port = parsed.port
+        except ValueError:
+            # 端口畸形：保留原样端口（不解析），只剥凭据。
+            return _strip_userinfo_by_regex(text)
+        if port:
+            host = f"{host}:{port}"
+    except (ValueError, TypeError, AttributeError):
+        return _strip_userinfo_by_regex(text)
+    return parsed._replace(netloc=host).geturl()
+
+
+def _split_url_query_and_fragment(text: str) -> Tuple[str, str, str]:
+    """把 URL 拆成 (base, query, fragment)，不依赖 urllib（畸形 URL 也要能用）。
+
+    ``base`` 不含 ``?`` / ``#``；``query`` 与 ``fragment`` 是去掉分隔符后的原文。
+    fragment 内部的 ``?`` 不当成 query 分隔符——它属于片段自身内容。
+    """
+    head, sep_fragment, fragment = text.partition("#")
+    base, sep_query, query = head.partition("?")
+    return base, (query if sep_query else ""), (fragment if sep_fragment else "")
+
+
+def _filter_url_pairs(raw: str, strip_keys: frozenset) -> List[str]:
+    """按 key 过滤 ``a=1&b=2`` 形式的参数串，保留其余部分的原始顺序与原文。
+
+    这里刻意用"逐段过滤 + 用 ``&`` 重新连接"，而不是正则把
+    ``(?:^|[?&#])(?:keys)=...`` 整段删掉：
+    正则那种写法会把前面的分隔符一起吃掉，于是
+    ``?pwd=x&foo=bar`` 剥完变成 ``&foo=bar``（``?`` 丢了 → 畸形链接），
+    而且剩下的 ``&foo=bar`` 已经不在 query 位置上，
+    后续 ``mask_http_download_url`` 也就认不出它是参数、可能整段逃过脱敏。
+    """
+    if not raw:
+        return []
+    kept: List[str] = []
+    for part in raw.split("&"):
+        if not part:
+            continue
+        key, sep, _value = part.partition("=")
+        # 无 "=" 的裸片段 / 空 key 一律保留：它可能是路径的一部分，不该被吃掉。
+        if sep and key.strip().lower() in strip_keys:
+            continue
+        kept.append(part)
+    return kept
+
+
+def _join_url_query_and_fragment(base: str, pairs: List[str], fragment: str) -> str:
+    """把过滤后的参数与片段拼回链接：有参数就补 ``?``，有片段就补 ``#``。"""
+    out = base
+    if pairs:
+        out = f"{out}?{'&'.join(pairs)}"
+    if fragment:
+        out = f"{out}#{fragment}"
+    return out
+
+
+def _tidy_stripped_url_query(text: str) -> str:
+    """抹掉参数后可能留下 "?" / "&" 悬空，收尾成干净链接。"""
+    cleaned = re.sub(r"\?&+", "?", text)
+    cleaned = re.sub(r"[?&]+($|#)", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _strip_url_secret_params(value: str, strip_keys: frozenset) -> str:
+    """把 query 与 fragment 里命中 ``strip_keys`` 的参数抹掉，其余部分逐字保留。
+
+    query 与 fragment 分开过滤：``#pwd=xxx`` 这种提取码片段同样要剥。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    base, query, fragment = _split_url_query_and_fragment(text)
+    kept_query = _filter_url_pairs(query, strip_keys)
+    kept_fragment = _filter_url_pairs(fragment, strip_keys)
+    return _tidy_stripped_url_query(
+        _join_url_query_and_fragment(base, kept_query, "&".join(kept_fragment)),
+    )
+
+
+def _strip_source_url_secrets(value: str) -> str:
+    """把分享链接里的提取码 / token 等敏感查询参数抹掉，只留可再粘贴的分享入口。"""
+    return _strip_url_secret_params(value, _SOURCE_URL_SECRET_QUERY_KEY_SET)
+
+
+def _normalize_source_url(raw: Any, *, keep_baidu_pass_code: bool = False) -> str:
+    """把一条原始输入清洗成可对外的源链接。
+
+    只有 ``keep_baidu_pass_code=True`` 且本条确实是百度分享入口时才保留提取码；
+    其余情况（含所有非百度平台）走与展示路径完全相同的清洗链（剥离 → 截断 →
+    抹掉 URL 内嵌账号密码），保证"非百度平台行为不变"是可以逐字节校验的事实，
+    而不是口头承诺。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if keep_baidu_pass_code and _is_baidu_share_url(text):
+        cleaned = _strip_source_url_userinfo(text)
+        cleaned = _strip_url_secret_params(cleaned, _REFILL_STRIP_QUERY_KEY_SET)
+        if len(cleaned) > _SOURCE_URLS_MAX_LENGTH:
+            cleaned = cleaned[:_SOURCE_URLS_MAX_LENGTH]
+        return cleaned.strip()
+
+    cleaned = _strip_source_url_secrets(text)
+    if len(cleaned) > _SOURCE_URLS_MAX_LENGTH:
+        cleaned = cleaned[:_SOURCE_URLS_MAX_LENGTH]
+    # 惰性导入，避免 routes 顶部 import 循环。
+    from ..core.http_download_service import mask_http_download_url
+
+    masked = mask_http_download_url(cleaned)
+    if masked:
+        cleaned = masked
+    return cleaned.strip()
+
+
+def _collect_source_urls(metadata: Dict[str, Any], *, keep_baidu_pass_code: bool = False) -> List[str]:
+    """按既有的 20 条 / 2048 字符上限与去重口径收集源链接。
+
+    逐条 try/except：任何单条畸形输入（例如端口越界让 ``urlparse`` 抛 ValueError）
+    只跳过这一条，不影响其余链接，也绝不让端点 500。异常只记类型名——URL 本身
+    可能带凭据，不能进日志。
+    """
+    if not isinstance(metadata, dict):
+        return []
+    raw_urls = metadata.get("urls")
+    if not isinstance(raw_urls, (list, tuple)):
+        return []
+    urls: List[str] = []
+    seen: set[str] = set()
+    for raw in raw_urls:
+        try:
+            text = _normalize_source_url(raw, keep_baidu_pass_code=keep_baidu_pass_code)
+        except Exception as exc:  # noqa: BLE001 - 单条坏数据不得打挂整个端点
+            logger.warning("源链接清洗失败，已跳过该条: %s", type(exc).__name__)
+            continue
+        if not text:
+            continue
+        identity = text.rstrip("/")
+        if identity in seen:
+            continue
+        seen.add(identity)
+        urls.append(text)
+        if len(urls) >= _SOURCE_URLS_MAX_ITEMS:
+            break
+    return urls
+
+
+def _build_source_urls(metadata: Dict[str, Any]) -> List[str]:
+    """展示路径：抽取白名单源链接，逐条剥离提取码 / token 并抹掉账号密码。
+
+    只读 ``urls``（用户原始输入），不读 ``resolved_urls``（解析后的签名直链）。
+    """
+    return _collect_source_urls(metadata, keep_baidu_pass_code=False)
+
+
+def _build_refill_source_urls(metadata: Dict[str, Any]) -> List[str]:
+    """回填路径：产出「用户主动回填」时可再次预览的源链接。
+
+    与 ``_build_source_urls`` 的唯一差别是百度分享保留提取码；
+    ``resolved_urls``（签名直链）依旧完全不读，上限 / 去重规则完全一致。
+    """
+    return _collect_source_urls(metadata, keep_baidu_pass_code=True)
+
+
+def _refill_source_urls_contain_pass_code(urls: List[str]) -> bool:
+    """回填结果里是否真的带上了提取码（前端据此提示"请手工补码"）。"""
+    return any(
+        re.search(r"(?i)[?&#](?:pwd|password|passcode|pass_code|code)=", str(url or ""))
+        for url in urls or []
+    )
+
+
 def _serialize_http_download_task(task, *, compact: bool = False) -> dict:
     from ..core.baidu_netdisk_service import (
         build_baidu_netdisk_batch_title,
@@ -19619,6 +19903,7 @@ def _serialize_http_download_task(task, *, compact: bool = False) -> dict:
         "rjcode": "",
         "work_title": work_title,
         "source_label": metadata.get("source_label", ""),
+        "source_urls": _build_source_urls(metadata),
         "status": status_value,
         "display_status": display_status,
         "progress": progress,
@@ -19659,6 +19944,10 @@ def _serialize_http_download_task(task, *, compact: bool = False) -> dict:
             "platforms": metadata.get("platforms", []),
             "platform_label": metadata.get("platform_label", ""),
             "svip_speed": bool(metadata.get("svip_speed")),
+            # 等待态展示：lane 与 queue_reason 由 TaskEngine（t3）写入，
+            # 不放进白名单的话详情面板看不到「在等哪条通道、为什么排队」。
+            "lane": metadata.get("lane", ""),
+            "queue_reason": metadata.get("queue_reason"),
         },
     }
 
@@ -20647,6 +20936,49 @@ async def baidu_netdisk_backend_health():
     except Exception as exc:
         logger.warning("百度网盘后端健康检查失败: %s", sanitize_text_for_log(exc))
         raise HTTPException(status_code=500, detail=f"健康检查失败: {str(exc)}")
+
+
+@app.post("/api/download/tasks/{task_id}/refill-source-urls")
+async def download_task_refill_source_urls(task_id: str):
+    """用户显式点「重新填入下载输入框」时才取一次回填专用的源链接。
+
+    为什么不并进任务状态响应：状态接口每次轮询都会回传，字段进响应就等于
+    「自动渲染」，提取码会长期停留在前端与浏览器缓存里。这里做成单独的
+    POST 端点（不缓存、不进列表响应），只在用户主动点击的瞬间取一次。
+
+    返回的 ``urls`` 对百度分享保留提取码（用户自己的分享口令，回填后要能重新
+    预览），token / sign / randsk / bdstoken / secret / cookie 等真实凭据依旧剥离，
+    ``resolved_urls`` 签名直链从不读取。``display_urls`` 是同一批链接的展示脱敏
+    版本，供前端判断「值不值得提示用户」而不必自己再算一次。
+    """
+    from ..core.task_engine import TaskType, get_task_engine
+
+    engine = get_task_engine()
+    task = engine.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task.type not in {TaskType.HTTP_DOWNLOAD, TaskType.BAIDU_NETDISK_DOWNLOAD}:
+        raise HTTPException(status_code=400, detail="该任务通道不支持回填源链接")
+
+    metadata = _task_metadata_with_redis_runtime(task)
+    urls = _build_refill_source_urls(metadata)
+    if not urls:
+        return {
+            "success": True,
+            "task_id": str(getattr(task, "id", "") or task_id),
+            "urls": [],
+            "display_urls": [],
+            "has_pass_code": False,
+            "message": "该任务没有可回填的原始源链接",
+        }
+    return {
+        "success": True,
+        "task_id": str(getattr(task, "id", "") or task_id),
+        "urls": urls,
+        "display_urls": _build_source_urls(metadata),
+        "has_pass_code": _refill_source_urls_contain_pass_code(urls),
+        "message": f"已准备 {len(urls)} 条源链接",
+    }
 
 
 @app.get("/api/baidu-netdisk/status")

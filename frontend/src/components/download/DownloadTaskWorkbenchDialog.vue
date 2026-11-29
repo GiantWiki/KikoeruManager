@@ -192,6 +192,17 @@
                         </div>
                       </div>
 
+                      <div v-if="getQueueWaitReason(task)" class="v1-queue-box">
+                        <Clock3 :size="14" />
+                        <div class="v1-queue-copy">
+                          <div class="v1-queue-title">排队原因</div>
+                          <div class="v1-queue-text">{{ getQueueWaitReason(task).message }}</div>
+                        </div>
+                        <div v-if="getQueueWaitDurationText(task)" class="v1-queue-duration">
+                          {{ getQueueWaitDurationText(task) }}
+                        </div>
+                      </div>
+
                       <div class="v1-path-grid">
                         <div class="v1-path-card">
                           <div class="v1-path-label">{{ sourcePathLabel }}</div>
@@ -200,6 +211,47 @@
                         <div class="v1-path-card">
                           <div class="v1-path-label">最终路径</div>
                           <div class="v1-path-value">{{ getFinalOutputDisplay(task) }}</div>
+                        </div>
+                      </div>
+
+                      <div v-if="getSourceUrls(task).length" class="v1-detail-section">
+                        <div class="v1-detail-section-head">
+                          <div>
+                            <div class="v1-detail-section-label">源链接</div>
+                            <div class="v1-detail-section-subtitle">
+                              此处为脱敏展示，已去除提取码与签名参数
+                            </div>
+                          </div>
+                          <div class="v1-detail-section-count">{{ getSourceUrls(task).length }} 个</div>
+                        </div>
+                        <div class="v1-source-url-list">
+                          <div
+                            v-for="(sourceUrl, sourceIndex) in getSourceUrls(task)"
+                            :key="`${task.id}-source-url-${sourceIndex}`"
+                            class="v1-source-url-row"
+                          >
+                            <span class="v1-source-url-text" :title="sourceUrl">{{ sourceUrl }}</span>
+                            <button
+                              type="button"
+                              class="v1-source-url-action"
+                              title="复制链接"
+                              @click.stop="copySourceUrl(sourceUrl)"
+                            >
+                              复制
+                            </button>
+                          </div>
+                          <button
+                            v-if="canRefillTask(task)"
+                            type="button"
+                            class="v1-source-url-fill"
+                            :disabled="refillingTaskId === String(task.id || '')"
+                            @click.stop="requestRefillSourceUrls(task)"
+                          >
+                            {{ refillingTaskId === String(task.id || '') ? '正在取回填链接…' : '重新填入下载输入框' }}
+                          </button>
+                          <div v-if="canRefillTask(task)" class="v1-source-url-hint">
+                            回填会带上你自己的分享提取码（仅百度网盘分享），Cookie / 签名参数不会被取回。
+                          </div>
                         </div>
                       </div>
 
@@ -332,11 +384,14 @@ import { DotLottieVue } from '@lottiefiles/dotlottie-vue'
 import { Archive, AlertCircle, ArrowUpToLine, CheckCircle2, Clock3, Cloud, CloudDownload, Download, HardDriveUpload, Layers, Minimize2, Pause, Play, RefreshCw, Search, TriangleAlert, X, XCircle, Zap } from 'lucide-vue-next'
 import { computed, nextTick, ref, watch } from 'vue'
 import { useVirtualizer } from '@tanstack/vue-virtual'
+import { ElMessage } from 'element-plus'
 import downloadIconAnimation from '../../assets/anime/download-icon-clean.json?url'
 import uploadToCloudAnimation from '../../assets/anime/Uploading to cloud.lottie'
 import successConfettiAnimation from '../../assets/anime/success confetti.lottie'
 import AppLottieProgressBar from '../common/AppLottieProgressBar.vue'
 import AppEmptyState from '../common/AppEmptyState.vue'
+import { httpDownloadApi } from '../../api'
+import { normalizeRefillResponse, resolveSourceUrlRefillProvider } from '../../views/_sourceUrlRefill.js'
 
 const props = defineProps({
   visible: { type: Boolean, default: false },
@@ -372,6 +427,7 @@ const emit = defineEmits([
   'resume-task',
   'cancel-task',
   'load-files',
+  'refill-source-urls',
 ])
 
 const activeFilter = ref('all')
@@ -649,8 +705,117 @@ function getTaskStatusMetaIcon(task) {
   const status = String(task?.display_status || task?.status || '')
   if (status === 'completed') return CheckCircle2
   if (status === 'failed' || status === 'partial_failed') return TriangleAlert
-  if (status === 'paused' || status === 'pending' || status === 'waiting_retry') return Clock3
+  if (status === 'paused' || status === 'pending' || status === 'waiting_retry' || status === 'cancelled') return Clock3
   return Archive
+}
+
+// 后端 source_urls 白名单：只有用户原始分享入口，已剥离提取码 / token / 签名直链。
+function getSourceUrls(task) {
+  const rows = task?.source_urls
+  if (!Array.isArray(rows)) return []
+  return rows
+    .map(item => String(item || '').trim())
+    .filter(Boolean)
+}
+
+// 等待中的任务由 t3 在 task_metadata.queue_reason 写通道与排队原因；
+// 这里只做展示，不参与任何准入判断。
+function getQueueWaitReason(task) {
+  const reason = task?.task_metadata?.queue_reason
+  if (!reason || typeof reason !== 'object') return null
+  const message = String(reason.message || '').trim()
+  if (!message) return null
+  return {
+    code: String(reason.code || ''),
+    lane: String(reason.lane || ''),
+    message,
+    running: Number(reason.running || 0),
+    limit: Number(reason.limit || 0),
+  }
+}
+
+// 排队时长以任务创建时间为起点（后端没有单独的入队时间戳）。
+// 用 created_at 而不是 started_at：等待中的任务还没有 started_at，
+// 而 created_at 一定存在，且等待时长本来就是从创建算起最贴近用户体感。
+function getQueueWaitDurationText(task) {
+  const reason = getQueueWaitReason(task)
+  if (!reason) return ''
+  const since = String(task?.created_at || '').trim()
+  if (!since) return ''
+  const startedMs = new Date(since).getTime()
+  if (!Number.isFinite(startedMs)) return ''
+  const elapsed = Math.floor((Date.now() - startedMs) / 1000)
+  if (elapsed < 1) return ''
+  return formatWaitDuration(elapsed)
+}
+
+function formatWaitDuration(totalSeconds) {
+  const seconds = Math.max(0, Math.floor(Number(totalSeconds || 0)))
+  if (seconds < 60) return `已等待 ${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `已等待 ${minutes} 分钟`
+  const hours = Math.floor(minutes / 60)
+  const restMinutes = minutes % 60
+  return restMinutes ? `已等待 ${hours} 小时 ${restMinutes} 分钟` : `已等待 ${hours} 小时`
+}
+
+async function copySourceUrl(value) {
+  const text = String(value || '').trim()
+  if (!text) return
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const el = document.createElement('textarea')
+      el.value = text
+      document.body.appendChild(el)
+      el.select()
+      document.execCommand('copy')
+      document.body.removeChild(el)
+    }
+    ElMessage.success('已复制源链接')
+  } catch {
+    ElMessage.warning('复制失败')
+  }
+}
+
+// 回填必须走单独端点，不能复用 task.source_urls：
+// 那份是每次轮询都回传、供自动渲染的脱敏版本，百度分享提取码已按展示契约剥离，
+// 拿它回填等于让用户重新预览必然失败。这里只在用户点击的瞬间取一次完整输入，
+// 取回的内容只落在输入框草稿里，不写回任务列表缓存、不进任务状态响应。
+const refillingTaskId = ref('')
+
+// 只有接入了回填能力的下载通道才显示按钮：社团补全等页面复用同一个弹窗但
+// 没有下载输入框，显示按钮只会让人点了报错。
+function canRefillTask(task) {
+  return Boolean(resolveSourceUrlRefillProvider(task))
+}
+
+async function requestRefillSourceUrls(task) {
+  const taskId = String(task?.id || '').trim()
+  if (!taskId) {
+    ElMessage.warning('无法识别任务')
+    return
+  }
+  if (!canRefillTask(task)) {
+    ElMessage.warning('该任务通道不支持回填到下载输入框')
+    return
+  }
+  if (refillingTaskId.value) return
+  refillingTaskId.value = taskId
+  try {
+    const payload = await httpDownloadApi.refillSourceUrls(taskId)
+    const { urls, hasPassCode } = normalizeRefillResponse(payload)
+    if (!urls.length) {
+      ElMessage.warning(payload?.message || '该任务没有可回填的原始源链接')
+      return
+    }
+    emit('refill-source-urls', { task, urls, hasPassCode })
+  } catch (error) {
+    ElMessage.error(error?.response?.data?.detail || error?.message || '取回填链接失败')
+  } finally {
+    refillingTaskId.value = ''
+  }
 }
 
 function formatSize(bytes) {
@@ -1163,7 +1328,7 @@ function hasTaskFailures(task) {
 
 function getDownloadTaskStatusLabel(task) {
   const status = String(task?.display_status || task?.status || '')
-  const map = { pending: '等待中', processing: '处理中', completed: '已完成', partial_failed: '部分失败', failed: '失败', paused: '已暂停', waiting_retry: '等待重试' }
+  const map = { pending: '等待中', processing: '处理中', completed: '已完成', partial_failed: '部分失败', failed: '失败', paused: '已暂停', waiting_retry: '等待重试', cancelled: '已取消' }
   if (status === 'completed' && isUploadEnabled(task)) return '已上传 / 已入库'
   return map[status] || (status || '未知')
 }
@@ -1223,6 +1388,7 @@ function getTaskStageLabel(task) {
   if (status === 'waiting_retry') return '等待重试'
   if (status === 'pending') return isUploadMode.value ? '等待上传' : '等待开始'
   if (status === 'paused') return '已暂停'
+  if (status === 'cancelled') return '已取消'
   if (status === 'failed') return '失败'
   if (status === 'partial_failed' || (status === 'completed' && hasTaskFailures(task))) return '部分失败'
   if (status === 'completed') return isUploadEnabled(task) ? '已上传 / 已入库' : '已完成'
@@ -1775,6 +1941,11 @@ function buildUnifiedFileRows(task) {
 .v1-error-box { display: flex; gap: 10px; margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
 .v1-error-title { font-size: 12px; font-weight: 800; }
 .v1-error-text { margin-top: 4px; font-size: 12px; line-height: 1.55; word-break: break-word; }
+.v1-queue-box { display: flex; align-items: center; gap: 10px; margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+.v1-queue-copy { flex: 1; min-width: 0; }
+.v1-queue-title { font-size: 12px; font-weight: 800; }
+.v1-queue-text { margin-top: 4px; font-size: 12px; line-height: 1.55; word-break: break-word; }
+.v1-queue-duration { flex-shrink: 0; border-radius: 999px; border: 1px solid rgba(217, 119, 6, 0.28); background: rgba(255, 255, 255, 0.86); color: #b45309; font-size: 10.5px; font-weight: 800; line-height: 20px; padding: 0 8px; white-space: nowrap; }
 .v1-path-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
 .v1-path-card { padding: 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.78); border: 1px solid rgba(24, 24, 27, 0.1); box-shadow: 0 2px 10px rgba(24, 24, 27, 0.04); }
 .v1-path-label,.v1-detail-section-label { color: #71717a; font-size: 10px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
@@ -1784,6 +1955,15 @@ function buildUnifiedFileRows(task) {
 .v1-detail-section-subtitle { margin-top: 3px; color: #64748b; font-size: 11px; font-weight: 650; }
 .v1-detail-section-count { flex-shrink: 0; border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.28); background: rgba(255, 255, 255, 0.86); color: #475569; font-size: 10.5px; font-weight: 800; line-height: 20px; padding: 0 8px; }
 .v1-file-list,.v1-log-list { margin-top: 8px; }
+.v1-source-url-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.v1-source-url-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.82); border: 1px solid rgba(24, 24, 27, 0.1); }
+.v1-source-url-text { flex: 1; min-width: 0; color: #3f3f46; font-size: 11.5px; line-height: 1.5; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.v1-source-url-action,.v1-source-url-fill { flex-shrink: 0; cursor: pointer; border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.34); background: rgba(255, 255, 255, 0.9); color: #475569; font-size: 11px; font-weight: 800; line-height: 24px; padding: 0 12px; transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1); }
+.v1-source-url-fill { align-self: flex-start; margin-top: 2px; color: #18181b; background: rgba(250, 250, 250, 0.9); border-color: rgba(24, 24, 27, 0.16); }
+.v1-source-url-action:hover,.v1-source-url-fill:hover { transform: translateY(-2px) scale(1.02); background: #ffffff; border-color: rgba(24, 24, 27, 0.24); box-shadow: inset 0 1px 0 rgba(255,255,255,.88), 0 10px 18px rgba(24, 24, 27, 0.1); }
+.v1-source-url-action:active,.v1-source-url-fill:active { transform: translateY(0) scale(0.96); }
+.v1-source-url-fill:disabled { opacity: 0.62; cursor: progress; transform: none; box-shadow: none; }
+.v1-source-url-hint { color: #71717a; font-size: 10.5px; line-height: 1.6; margin-top: 2px; }
 .v1-file-list {
   display: grid;
   gap: 0;
@@ -2195,6 +2375,44 @@ function buildUnifiedFileRows(task) {
   background: rgba(248, 113, 113, 0.12);
   color: #fca5a5;
   border-color: rgba(248, 113, 113, 0.26);
+}
+
+:global(html.kikoerumanager-dark .v1-queue-box) {
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.26);
+}
+
+:global(html.kikoerumanager-dark .v1-queue-duration) {
+  background: rgba(24, 24, 27, 0.6);
+  border-color: rgba(251, 191, 36, 0.3);
+  color: #fcd34d;
+}
+
+:global(html.kikoerumanager-dark .v1-source-url-row) {
+  background: rgba(24, 24, 27, 0.55);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+:global(html.kikoerumanager-dark .v1-source-url-text) {
+  color: #d4d4d8;
+}
+
+:global(html.kikoerumanager-dark .v1-source-url-action),
+:global(html.kikoerumanager-dark .v1-source-url-fill) {
+  background: rgba(39, 39, 42, 0.86);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #e4e4e7;
+}
+
+:global(html.kikoerumanager-dark .v1-source-url-action:hover),
+:global(html.kikoerumanager-dark .v1-source-url-fill:hover) {
+  background: rgba(63, 63, 70, 0.94);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+:global(html.kikoerumanager-dark .v1-source-url-hint) {
+  color: #a1a1aa;
 }
 
 :global(html.kikoerumanager-dark .v1-scrollbar::-webkit-scrollbar-thumb) {

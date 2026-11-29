@@ -2053,6 +2053,14 @@ export const httpDownloadApi = {
     return response.data
   },
 
+  // 回填专用：只在用户点「重新填入下载输入框」时调一次。
+  // 不用状态接口里的 source_urls——那是每次轮询都回传的展示脱敏字段，
+  // 百度分享提取码在那边必须被剥离，拿它回填会导致重新预览必然失败。
+  refillSourceUrls: async (taskId) => {
+    const response = await apiClient.post(`/download/tasks/${taskId}/refill-source-urls`)
+    return response.data
+  },
+
   pikpakStatus: async (payload = {}) => {
     const response = await apiClient.get('/http-download/pikpak/status', {
       params: {

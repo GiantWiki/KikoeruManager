@@ -179,6 +179,7 @@
         @resume-task="resumeHttpDownloadTask"
         @cancel-task="cancelHttpDownloadTask"
         @load-files="task => loadFullWorkbenchTaskFiles(task, httpDownloadWorkbenchTasks)"
+        @refill-source-urls="handleRefillSourceUrls"
       />
     </div>
 
@@ -208,6 +209,7 @@
         @resume-task="resumeBaiduNetdiskTask"
         @cancel-task="cancelBaiduNetdiskTask"
         @load-files="task => loadFullWorkbenchTaskFiles(task, baiduNetdiskWorkbenchTasks)"
+        @refill-source-urls="handleRefillSourceUrls"
       />
     </div>
 
@@ -760,6 +762,11 @@ import {
   replaceTrackedDownloadTaskId,
   selectTrackedDownloadTasks,
 } from './_downloadWorkbenchTracking.js'
+import {
+  buildRefillDraft,
+  resolveSourceUrlRefillProvider,
+  shouldHintPassCode,
+} from './_sourceUrlRefill.js'
 
 const { isMobile: isMobileViewport } = useViewport()
 const route = useRoute()
@@ -2019,8 +2026,44 @@ function handleHttpDownloadBackgroundCardAction(action) {
   }
 }
 
-async function pauseHttpDownloadTask(task) {
-  const taskId = String(task?.id || task?.active_task_id || '').trim()
+// ---------------------------------------------------------------------------
+// 任务详情「重新填入下载输入框」
+//
+// 只由用户显式点击触发：绝不在取消 / 失败瞬间自动回填，避免把手滑取消的
+// 任务又塞回输入框。已有草稿一律保留，新链接按规范身份去重后追加。
+// 回填后旧预览已与新输入不匹配，必须失效并要求重新预览。
+// ---------------------------------------------------------------------------
+function handleRefillSourceUrls({ task, urls, hasPassCode } = {}) {
+  const list = (Array.isArray(urls) ? urls : []).map(item => String(item || '').trim()).filter(Boolean)
+  if (!list.length) {
+    ElMessage.warning('该任务没有可回填的原始源链接')
+    return
+  }
+  const provider = resolveSourceUrlRefillProvider(task)
+  if (!provider) {
+    ElMessage.warning('该任务通道不支持回填到下载输入框')
+    return
+  }
+  const target = provider === 'baidu' ? baiduNetdiskDraft : httpDownloadDraft
+  const { draft, added, upgraded } = buildRefillDraft(target.value, list)
+  if (!added && !upgraded) {
+    ElMessage.info('这些源链接已经在下载输入框里了')
+    return
+  }
+  activeWorkspaceTab.value = provider
+  target.value = draft
+  // upgraded > 0：输入框里本来就有这条分享但没写提取码，本次只补码、不覆盖用户已写的其它内容。
+  const parts = []
+  if (added) parts.push(`新增 ${added} 条`)
+  if (upgraded) parts.push(`补全 ${upgraded} 条提取码`)
+  ElMessage.success(`已${parts.join('、')}，请重新预览后再开始下载`)
+  // 百度分享如果回填里确实没有提取码，直接告诉用户要手工补，别让他反复点预览。
+  if (shouldHintPassCode(provider, list) && !hasPassCode) {
+    ElMessage.warning('这些百度分享没有提取码，请手工补上后再预览')
+  }
+}
+
+async function pauseHttpDownloadTask(task) {  const taskId = String(task?.id || task?.active_task_id || '').trim()
   if (!taskId) return ElMessage.warning('无法识别 HTTP 下载任务')
   try {
     await httpDownloadApi.pause(taskId)
