@@ -20,6 +20,7 @@ import time
 from typing import Callable, Iterator, Optional
 
 from ._helpers import extract_rjcode as _extract_rjcode
+from ._helpers import is_download_internal_path as _is_download_internal_path
 from ._helpers import is_filter_recovery_path as _is_filter_recovery_path
 from ._helpers import should_skip_name as _should_skip
 from .types import IndexEntry
@@ -136,9 +137,9 @@ class LocalScanner:
                 )
 
         subtree_relative = _to_relative_posix(normalized_subtree, normalized_root)
-        if _is_filter_recovery_path(subtree_relative):
+        if _is_filter_recovery_path(subtree_relative) or _is_download_internal_path(subtree_relative):
             logger.info(
-                "[LocalScanner] 跳过删除恢复缓存子树 library=%s subtree=%s",
+                "[LocalScanner] 跳过内部缓存/下载临时子树 library=%s subtree=%s",
                 library_id,
                 normalized_subtree,
             )
@@ -229,7 +230,7 @@ class LocalScanner:
                     for entry in iterator:
                         try:
                             name = entry.name
-                            if _should_skip(name):
+                            if _should_skip(name) or _is_download_internal_path(name):
                                 continue
 
                             child_absolute = entry.path

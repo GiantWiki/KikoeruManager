@@ -15,6 +15,8 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from ..redis_service import get_redis_service
+from ._helpers import ARIA2_SIDECAR_SUFFIX as _ARIA2_SIDECAR_SUFFIX
+from ._helpers import aria2_sidecar_target_path, is_download_internal_path
 from .mutation_service import get_library_index_mutation_service
 
 logger = logging.getLogger(__name__)
@@ -52,7 +54,8 @@ def _is_transient_generation_block(error: BaseException) -> bool:
 # "活跃"必须按 mtime 判定而不是"存在"：aria2 下载中会周期性重写控制文件
 # （--save-interval 默认 60s）。若 aria2 异常退出留下孤儿 .aria2，
 # 按"存在"判定会把那个目录永久静默、索引再也不更新。
-_ARIA2_SIDECAR_SUFFIX = ".aria2"
+#
+# 后缀常量与 LocalScanner 共用 _helpers.ARIA2_SIDECAR_SUFFIX，避免两处漂移。
 _ARIA2_SIDECAR_ACTIVE_SECONDS = 600.0
 _INOTIFY_LIMIT_PATHS = {
     "max_user_watches": "/proc/sys/fs/inotify/max_user_watches",
@@ -159,10 +162,11 @@ class _InventoryEventHandler(FileSystemEventHandler):
         self.root_path = root_path
 
     def on_any_event(self, event) -> None:
-        if getattr(event, "event_type", "") in {"opened", "closed", "closed_no_write"}:
+        event_type = getattr(event, "event_type", "")
+        if event_type in {"opened", "closed", "closed_no_write"}:
             return
         # watchdog 为目录创建/移动合成后代事件；父目录事件已覆盖整棵子树。
-        if getattr(event, "is_synthetic", False) and getattr(event, "event_type", "") in {
+        if getattr(event, "is_synthetic", False) and event_type in {
             "created", "moved",
         }:
             return
@@ -175,13 +179,22 @@ class _InventoryEventHandler(FileSystemEventHandler):
             return
         paths = [getattr(event, "src_path", None), getattr(event, "dest_path", None)]
         for path in paths:
-            if path:
-                self.owner.mark_dirty(
-                    self.library_id,
-                    self.root_path,
-                    str(path),
-                    coalesce=not getattr(event, "is_directory", False),
-                )
+            if not path:
+                continue
+            normalized = str(path)
+            # aria2 完成时删除的是控制文件，真正需要更新最终大小的是去掉
+            # .aria2 后缀的数据文件。其它临时文件事件直接忽略；若它们通过
+            # rename/move 变成正式文件，dest_path 仍会走正常 reconcile。
+            if event_type == "deleted":
+                normalized = aria2_sidecar_target_path(normalized) or normalized
+            if is_download_internal_path(normalized):
+                continue
+            self.owner.mark_dirty(
+                self.library_id,
+                self.root_path,
+                normalized,
+                coalesce=not getattr(event, "is_directory", False),
+            )
 
     def on_error(self, _event) -> None:
         self.owner.request_generation_recovery(
@@ -679,8 +692,20 @@ class LibraryIndexWatcherDriver:
         root_path = self._roots.get(library_id)
         if not root_path:
             return
+        # 事件入口之外还有 Redis 启动恢复、业务直调和巡检等来源，必须在这里
+        # 再做一次防御。.aria2 删除后的 dirty 只 reconcile 数据文件本身；
+        # 其它临时路径永远不应成为库存索引 effect。
+        reconcile_paths = []
+        for path in absolute_paths:
+            normalized = aria2_sidecar_target_path(path) or path
+            if is_download_internal_path(normalized):
+                continue
+            reconcile_paths.append(normalized)
+        absolute_paths = list(dict.fromkeys(reconcile_paths))
+        if not absolute_paths:
+            return
         # 下载中的路径先跳过：文件大小一直在变，扫了也马上过期。
-        # 等 aria2 删掉 .aria2 的那一刻会重新产生事件，届时再 reconcile。
+        # 等 aria2 删掉 .aria2 的那一刻会重新产生目标数据文件事件，届时再 reconcile。
         suppressed = [path for path in absolute_paths if _has_active_aria2_sidecar(path)]
         if suppressed:
             logger.debug(

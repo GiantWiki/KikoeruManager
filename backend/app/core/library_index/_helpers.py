@@ -16,6 +16,40 @@ _RJ_PATTERN = re.compile(r"[RVB]J(?:\d{6,8})(?!\d)", re.IGNORECASE)
 # 跳过的目录 / 文件名（小写）：群晖回收站、索引目录、删除恢复缓存等
 _FILTER_RECOVERY_DIRNAME = "filter-recovery"
 _SKIP_LOWER = {"#recycle", "@eadir", "__macosx", _FILTER_RECOVERY_DIRNAME}
+ARIA2_SIDECAR_SUFFIX = ".aria2"
+_DOWNLOAD_CONTROL_NAMES = {".aria2-rpc", ".baidu-netdisk-staging"}
+_DOWNLOAD_TEMP_SUFFIXES = (".part", ARIA2_SIDECAR_SUFFIX)
+
+
+def aria2_sidecar_target_path(path: str) -> Optional[str]:
+    """把 ``数据文件.aria2`` 映射回数据文件；非 sidecar 返回 ``None``。"""
+    value = str(path or "")
+    basename = value.replace("\\", "/").rsplit("/", 1)[-1]
+    if len(basename) <= len(ARIA2_SIDECAR_SUFFIX):
+        return None
+    if not basename.casefold().endswith(ARIA2_SIDECAR_SUFFIX):
+        return None
+    return value[:-len(ARIA2_SIDECAR_SUFFIX)]
+
+
+def is_download_internal_path(path: str) -> bool:
+    """路径是否属于下载实现细节，不应成为本地库存条目。
+
+    只把完整的 ``.part`` / ``.aria2`` 后缀视为临时文件，避免误伤
+    ``archive.part1.rar`` 等正常分卷。控制目录按任意路径组件匹配，
+    因而直接扫描 staging 内部文件时也不能绕过防御。
+    """
+    components = [
+        component.casefold()
+        for component in str(path or "").replace("\\", "/").split("/")
+        if component
+    ]
+    if any(component in _DOWNLOAD_CONTROL_NAMES for component in components):
+        return True
+    return any(
+        component.endswith(_DOWNLOAD_TEMP_SUFFIXES)
+        for component in components
+    )
 
 
 def should_skip_name(name: str) -> bool:
