@@ -116,3 +116,56 @@ async def test_stat_error_does_not_crash_and_logs(tmp_path, caplog):
         record.levelname == "WARNING" and "OSError" in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_vanished_file_fails_fast_without_waiting_timeout(tmp_path):
+    """文件被看到后又消失时必须立即失败，不能空等到 max_wait。
+
+    回归场景（线上实测）：百度网盘先把文件写进 .baidu-netdisk-staging，
+    下载完成后把文件移走并删除整个 staging 目录。旧实现在文件不存在时
+    静默 continue，把这个**永久性**消失当成"还没开始复制"，白等 1800 秒。
+    """
+    path = str(tmp_path / "vanished.rar")
+    exists_calls = {"n": 0}
+
+    def fake_exists(_path):
+        exists_calls["n"] += 1
+        # 第一次说在，之后一律不在，模拟下载完成后被移走
+        return exists_calls["n"] <= 1
+
+    def fake_stat(_path):
+        return SimpleNamespace(st_size=4096, st_mtime=time.time() - 10)
+
+    started = time.monotonic()
+    with patch("os.path.exists", side_effect=fake_exists), \
+         patch("os.stat", side_effect=fake_stat):
+        with pytest.raises(TimeoutError) as exc_info:
+            await wait_file_stable_robust(
+                path, max_wait=600, required_stable_checks=3,
+                check_interval=0.01, log_prefix="[T]",
+            )
+    elapsed = time.monotonic() - started
+
+    assert "消失" in str(exc_info.value)
+    # 关键断言：远小于 max_wait。给足余量避免慢机器抖动。
+    assert elapsed < 5, f"文件消失后不应空等，实际耗时 {elapsed:.1f}s"
+
+
+@pytest.mark.asyncio
+async def test_never_existing_file_still_waits(tmp_path):
+    """从未出现过的文件仍要等（文件可能在之后才被创建），不能立即失败。"""
+    path = str(tmp_path / "later.rar")
+
+    def fake_exists(_path):
+        return False
+
+    with patch("os.path.exists", side_effect=fake_exists):
+        with pytest.raises(TimeoutError) as exc_info:
+            await wait_file_stable_robust(
+                path, max_wait=0.1, required_stable_checks=3,
+                check_interval=0.01, log_prefix="[T]",
+            )
+
+    # 必须是"无进展超时"，而不是"消失"
+    assert "无任何进展" in str(exc_info.value)

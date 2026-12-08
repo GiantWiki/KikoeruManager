@@ -4754,6 +4754,14 @@ class ExtractService:
         start_time = asyncio.get_event_loop().time()
         last_progress_time = start_time
         last_max_size = 0
+        # 是否曾经真的看到过这个文件。
+        #
+        # 历史缺陷：文件不存在时直接 ``continue``，于是「下载中间态被移走 / 整个
+        # staging 目录被删除」这类**永久性**消失会被当成「还没开始复制」，一路空等
+        # 到 max_wait（线上实测一个已删除的百度网盘 staging 文件白等 1800 秒，
+        # 随后又因为超时消息过长写库失败）。等之前文件存在、等的时候不见了 =
+        # 不会再回来，必须立刻失败，让上层落问题作品。
+        seen_file = False
 
         logger.info(f"开始等待文件复制完成: {file_path}")
 
@@ -4776,8 +4784,15 @@ class ExtractService:
             try:
                 # 检查文件是否存在
                 if not os.path.exists(file_path):
+                    if seen_file:
+                        logger.error(
+                            "文件在等待复制过程中消失，立即失败不再空等: %s", file_path
+                        )
+                        raise TimeoutError(f"文件在等待复制过程中消失: {file_path}")
                     await asyncio.sleep(config.file_stable_interval)
                     continue
+
+                seen_file = True
 
                 # 获取文件大小 + mtime
                 stat = os.stat(file_path)
@@ -4841,6 +4856,10 @@ class ExtractService:
                 if current_time - last_progress_time > 60:  # 1分钟没有变化
                     logger.warning(f"文件复制可能已停滞: {file_path}, 当前大小: {current_size} bytes")
 
+            except TimeoutError:
+                # 超时必须向上抛：放在 ``except Exception`` 之后会被吞掉，
+                # 变成"sleep 一轮继续等"的死循环（正是文件消失空等 1800 秒的机制）。
+                raise
             except Exception as e:
                 logger.warning(f"等待文件稳定时出错: {e}")
                 await asyncio.sleep(config.file_stable_interval)

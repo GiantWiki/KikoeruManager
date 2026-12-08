@@ -59,6 +59,13 @@ async def wait_file_stable_robust(
     start_time = asyncio.get_event_loop().time()
     last_progress_time = start_time
     last_max_size = 0
+    # 是否曾经真的看到过这个文件。
+    #
+    # 历史缺陷：文件不存在时直接 ``continue``，于是「下载中间态被移走 / 整个
+    # staging 目录被删除」这类**永久性**消失会被当成「还没开始复制」，一路静默
+    # 空等到 max_wait 超时（线上实测白等 1800 秒）。区分这两种情况很简单：
+    # 等之前文件存在、等的时候不见了 = 不会再回来，必须立刻失败。
+    seen_file = False
 
     logger.info(f"{log_prefix} 开始等待文件复制完成: {file_path}")
 
@@ -79,8 +86,19 @@ async def wait_file_stable_robust(
 
         try:
             if not os.path.exists(file_path):
+                if seen_file:
+                    # 曾经存在、现在消失：文件被下载器移走、被删除，或所在临时
+                    # 目录（如百度网盘 .baidu-netdisk-staging）已被清理。继续等
+                    # 只会把任务卡到超时，直接失败让上层落问题作品。
+                    logger.error(
+                        "%s 文件在等待过程中消失，立即失败不再空等: %s",
+                        log_prefix, file_path,
+                    )
+                    raise TimeoutError(f"文件在等待过程中消失: {file_path}")
                 await asyncio.sleep(check_interval)
                 continue
+
+            seen_file = True
 
             stat = os.stat(file_path)
             current_size = stat.st_size
@@ -146,6 +164,10 @@ async def wait_file_stable_robust(
                     f"{log_prefix} 文件复制可能已停滞: {file_path}, 当前大小: {current_size} bytes"
                 )
 
+        except TimeoutError:
+            # 超时必须向上抛：否则会被下面的 ``except Exception`` 吞掉，
+            # 退化成"sleep 一轮继续等"的死循环。
+            raise
         except Exception as e:
             logger.warning(
                 "%s 等待文件稳定时出错: %s: %s (%s)",

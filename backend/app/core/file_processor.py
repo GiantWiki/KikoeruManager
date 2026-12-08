@@ -22,6 +22,7 @@ from ..core.polyglot_detector import find_embedded_archive
 from ..core.task_engine import Task, TaskType, get_task_engine
 from ..core.password_utils import normalize_password_value
 from .deferred_archive_service import get_deferred_archive_service
+from .library_index._helpers import is_download_internal_path
 
 logger = logging.getLogger(__name__)
 
@@ -508,6 +509,14 @@ class FileProcessor:
         """
         if self._has_active_aria2_sidecar(file_path):
             logger.debug("[FileProcessor] 跳过 aria2 下载中的文件: %s", file_path)
+            return False
+
+        # 下载器控制目录（.baidu-netdisk-staging / .aria2-rpc）里的文件是下载
+        # 中间态：百度网盘会先下到 staging 再移动到最终路径，下载结束还会删掉
+        # 整个 staging 目录。扫描时若不排除，会把中间态当成待入库压缩包建任务，
+        # 随后文件被移走、等待稳定的循环再也等不到目标，白等到 1800 秒超时。
+        if is_download_internal_path(file_path):
+            logger.debug("[FileProcessor] 跳过下载控制目录内的文件: %s", file_path)
             return False
 
         filename = Path(file_path).name.lower()
