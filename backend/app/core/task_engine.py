@@ -1454,7 +1454,7 @@ class TaskEngine:
             record.source_path = task.source_path
             record.output_path = task.output_path
             record.progress = int(task.progress or 0)
-            record.current_step = task.current_step
+            record.current_step = self._clamp_task_current_step(task.current_step)
             record.error_message = task.error_message
             record.created_at = task.created_at
             record.started_at = task.started_at
@@ -1469,6 +1469,22 @@ class TaskEngine:
         finally:
             db.close()
         self.persist_task_center_item_snapshot(task)
+
+    @staticmethod
+    def _clamp_task_current_step(value: object) -> str:
+        """把 current_step 截到列宽以内。
+
+        这是最后一道防线：任一进度 / 错误文案超长时，只应损失文案末尾，
+        绝不能让整次快照写入在 PostgreSQL 抛 StringDataRightTruncation，
+        否则任务真实状态（失败 / 完成）会一起丢掉，前端永远显示运行中。
+        历史实测：一条 106 字符超时消息就把失败状态写不进库。
+        """
+        from ..models.database import TASK_CURRENT_STEP_MAX_LENGTH
+
+        text_value = "" if value is None else str(value)
+        if len(text_value) <= TASK_CURRENT_STEP_MAX_LENGTH:
+            return text_value
+        return text_value[: max(0, TASK_CURRENT_STEP_MAX_LENGTH - 1)] + "…"
 
     def persist_task_center_item_snapshot(self, task: Task) -> None:
         """旁路写入任务中心物化快照，供后续 SQL 分页读路径切换前对照。"""

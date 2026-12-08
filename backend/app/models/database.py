@@ -101,6 +101,17 @@ def library_index_name_sort_key(value: Any) -> str:
 # 且迁移只允许加宽，绝不做截断。新增 TaskType 时不得再次缩短该上限。
 TASK_TYPE_MAX_LENGTH = 64
 
+# ``tasks.current_step`` 的宽度上限。
+#
+# 历史缺陷：这里原本是 String(100)。任务的 ``fail()`` 会把 ``current_step`` 写成
+# ``f"失败: {error}"``，而错误消息本身来自超时 / 解压 / 网络异常，长度不受控。
+# 线上实测一条 106 字符的超时消息直接把整次快照写入打断在
+# ``StringDataRightTruncation: value too long for type character varying(100)``，
+# 结果是「任务其实已经失败，但失败状态永远进不了库」，前端一直显示运行中。
+# 放宽到 512 覆盖所有进度文案，同时 ``persist_task_snapshot`` 仍然做防御性截断，
+# 保证任何后续超长文案都不会再让整个快照写入失败。
+TASK_CURRENT_STEP_MAX_LENGTH = 512
+
 
 class Task(Base):
     """任务表"""
@@ -112,7 +123,7 @@ class Task(Base):
     source_path = Column(Text)
     output_path = Column(Text)
     progress = Column(Integer, default=0)
-    current_step = Column(String(100))
+    current_step = Column(String(TASK_CURRENT_STEP_MAX_LENGTH))
     error_message = Column(Text)
     created_at = Column(DateTime, default=get_local_now)
     started_at = Column(DateTime)
@@ -3431,6 +3442,40 @@ def _migrate_tasks_schema(conn, existing_tables: Optional[set[str]] = None) -> N
         )
 
 
+def _migrate_tasks_current_step_schema(conn, existing_tables: Optional[set[str]] = None) -> None:
+    """把既有部署的 ``tasks.current_step`` 加宽到 ``TASK_CURRENT_STEP_MAX_LENGTH``。
+
+    只做加宽，不做截断。这是「任务其实失败了，但失败状态写不进库」的直接修复：
+    老库 ``varchar(100)`` 时，任何超过 100 字符的进度 / 错误文案都会让整次
+    ``persist_task_snapshot`` 在 PostgreSQL 抛 StringDataRightTruncation，
+    而该写入的异常处理器只记录警告，于是任务状态永久停留在旧值。
+    """
+    table_name = "tasks"
+    if existing_tables is not None and table_name not in existing_tables:
+        return
+    current_length = _column_character_maximum_length(conn, table_name, "current_step")
+    if current_length is not None and current_length >= TASK_CURRENT_STEP_MAX_LENGTH:
+        return
+    if current_length is None:
+        # 列不存在（老库）或已经是 TEXT：不做任何破坏性改写。
+        if not _column_exists(conn, table_name, "current_step"):
+            _db_logger.warning("[数据库] %s.current_step 列不存在，跳过加宽", table_name)
+        return
+    target = f"VARCHAR({TASK_CURRENT_STEP_MAX_LENGTH})"
+    conn.execute(text(f"ALTER TABLE {table_name} ALTER COLUMN current_step TYPE {target}"))
+    _db_logger.info(
+        "[数据库] 已将 %s.current_step 从 VARCHAR(%s) 加宽到 %s，避免长进度文案打断任务快照写入",
+        table_name,
+        current_length,
+        target,
+    )
+    updated_length = _column_character_maximum_length(conn, table_name, "current_step")
+    if updated_length is not None and updated_length < TASK_CURRENT_STEP_MAX_LENGTH:
+        raise RuntimeError(
+            f"{table_name}.current_step 长度升级失败，当前长度={updated_length}"
+        )
+
+
 def _migrate_dlsite_bonus_probe_cache_schema(conn, existing_tables: Optional[set[str]] = None) -> None:
     table_name = "dlsite_bonus_probe_cache"
     if existing_tables is not None and table_name not in existing_tables:
@@ -4358,6 +4403,7 @@ def _migrate_compat_schema(conn) -> None:
         _add_column_if_missing(conn, "notification_templates", "editor_mode", "VARCHAR(20)", "'html'", existing_columns=existing_columns)
         _add_column_if_missing(conn, "notification_templates", "blocks", "JSONB", "'[]'::jsonb", existing_columns=existing_columns)
     _migrate_tasks_schema(conn, existing_tables)
+    _migrate_tasks_current_step_schema(conn, existing_tables)
     if "work_metadata" in existing_tables:
         existing_columns = _existing_columns(
             conn,
