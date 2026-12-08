@@ -1,0 +1,26 @@
+* text=auto eol=lf
+
+# Shell / 容器脚本必须是 LF。Windows 上 core.autocrlf=true 会把工作区副本转成 CRLF，
+# 一旦这种副本被打进镜像，容器启动直接报 `env: 'bash\r': No such file or directory`。
+*.sh text eol=lf
+*.bash text eol=lf
+docker/entrypoint.sh text eol=lf
+
+# Windows 专用脚本保持 CRLF，避免 cmd / PowerShell 解析异常。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.iss text eol=crlf
+
+# 二进制资源不参与行尾转换。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.zip binary
+*.7z binary
+*.exe binary
+*.ico binary

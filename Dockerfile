@@ -35,6 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         wget \
         bash \
         xz-utils \
+        util-linux \
     && rm -rf /var/lib/apt/lists/*
 RUN sed -i 's/Components: main/Components: main contrib non-free non-free-firmware/g' /etc/apt/sources.list.d/debian.sources && \
     install -d /usr/share/postgresql-common/pgdg && \
