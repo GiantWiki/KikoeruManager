@@ -2,6 +2,16 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.77（2026-12-08）
+
+### 修复
+- **百度网盘多分享连续预览后，下载拿到别的分享的 randsk**：`BDCLND`（分享凭据）在实现里只有一个全局槽位，`_fetch_share_detail` 解析新分享时会把该值写进持久化 cookie（`_persist_cookie_patch`）。当用户在下载面板里逐个预览多个带提取码的分享，最终提交下载时读取到的 `BDCLND` 是**最后一个被预览分享**的值，而不是被下载这个分享的，百度侧表现为鉴权失败 / 拿不到下载地址。现改为 randsk 全程只随分享自身流转：移除 `_fetch_share_detail`、`_fetch_share_list_payload`、`_share_download_context`、`_transfer_share_item_by_web` 四处对全局 cookie 的静默回退，改为显式 `tokens["randsk"]` 与条目自身字段；并在 `_share_download_context` 缺 randsk 时用新增的 `_resolve_share_randsk()` 按该分享的提取码单独换一次（无提取码的公开分享直接返回空、不发请求，不让主流程抛错）。
+- **公开分享（无提取码）不再借道全局 BDCLND**：此前公开分享只是「碰巧」在槽位为空时能跑，一旦前面预览过带码分享就会被打上错误凭据。现在无码分享保持无 randsk，符合百度侧要求。
+
+### 已知限制
+- `_resolve_share_randsk()` 的自愈只覆盖「有提取码但上下文缺 randsk」这一种；批量任务里同一分享多次重试仍复用首次解析结果，不做逐次重取。
+- 本次改动只影响百度网盘的分享解析与下载上下文，未改动预览缓存结构、任务通道或操作历史。
+
 ## v2.6.76（2026-11-29）
 
 ### 新增
