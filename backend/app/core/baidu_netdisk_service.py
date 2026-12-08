@@ -1505,7 +1505,10 @@ class BaiduNetdiskService:
             if randsk:
                 cookie = self._merge_cookie_header(cookie, {"BDCLND": randsk})
                 tokens["randsk"] = randsk
-                self._persist_cookie_patch({"BDCLND": randsk})
+                # randsk（BDCLND）是「单个分享」的访问凭证，绝不能写回全局配置 cookie：
+                # 全局只有一个 BDCLND 槽位，预览多个分享后只会剩下最后一个分享的值，
+                # 其余分享会静默拿到别人的 sekey，百度回 -9/200025，被误报成「提取码错误」。
+                # 这里只把 randsk 留在本次请求的局部 cookie 与 tokens 里。
             refreshed_tokens = await self._fetch_share_page_tokens_compat(
                 feature,
                 cookie,
@@ -1576,7 +1579,9 @@ class BaiduNetdiskService:
             "share_id": str(tokens.get("shareid") or tokens.get("share_id") or "").strip(),
             "share_uk": str(tokens.get("share_uk") or tokens.get("uk") or "").strip(),
             "bdstoken": str(tokens.get("bdstoken") or "").strip(),
-            "randsk": str(tokens.get("randsk") or "").strip() or self._cookie_value(cookie, "BDCLND"),
+            # 只认本次分享自己验出来的 randsk。公开分享（无提取码）没有 randsk 时
+            # 留空，由下游按需重新解析，绝不回落到全局 BDCLND。
+            "randsk": str(tokens.get("randsk") or "").strip(),
             "shorturl": feature,
             "share_sign": str(tokens.get("sign") or "").strip(),
             "share_timestamp": str(tokens.get("timestamp") or "").strip(),
@@ -1701,6 +1706,58 @@ class BaiduNetdiskService:
                 return data
         return last_data or {"errno": 9019, "errmsg": "params error"}
 
+    async def _resolve_share_randsk(
+        self,
+        *,
+        feature: str,
+        pass_code: str,
+        cookie: str,
+        share_url: str = "",
+        timeout: float = 20,
+    ) -> str:
+        """按提取码向百度换取**本分享专属**的 randsk。
+
+        只用于缺 randsk 的自愈：绝不再读写全局 BDCLND 槽位，避免多分享串号。
+        """
+        code = str(pass_code or "").strip()
+        if not code:
+            return ""
+        shorturl = str(feature or "").strip()
+        if shorturl and not shorturl.startswith("1"):
+            shorturl = f"1{shorturl}"
+        if not shorturl:
+            return ""
+        referer = share_url or f"https://pan.baidu.com/s/{shorturl}"
+        try:
+            tokens = await self._fetch_share_page_tokens_compat(
+                shorturl,
+                cookie,
+                referer="https://pan.baidu.com/disk/home",
+                timeout=timeout,
+            )
+            verify_data = await self._verify_share_pass_code(
+                shorturl,
+                code,
+                tokens,
+                cookie,
+                referer,
+                timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - 自愈失败不能中断主流程
+            logger.warning(
+                "百度分享 randsk 自愈失败 shorturl=%s error=%s",
+                sanitize_text_for_log(shorturl, max_length=80),
+                sanitize_text_for_log(exc, max_length=200),
+            )
+            return ""
+        errno = _safe_int(
+            verify_data.get("errno", verify_data.get("err_no", 0)),
+            0,
+        )
+        if errno:
+            return ""
+        return str(verify_data.get("randsk") or "").strip()
+
     async def _fetch_share_folder_preview(
         self,
         tokens: Dict[str, Any],
@@ -1769,7 +1826,9 @@ class BaiduNetdiskService:
     ) -> Dict[str, Any]:
         share_uk = str(tokens.get("share_uk") or tokens.get("uk") or "").strip()
         shareid = str(tokens.get("shareid") or tokens.get("share_id") or "").strip()
-        randsk = str(tokens.get("randsk") or "").strip() or self._cookie_value(cookie, "BDCLND")
+        # 只认本分享的 tokens.randsk；公开分享（无提取码）本就没有 randsk，
+        # sekey 留空即可，不能拿全局 BDCLND 冒充。
+        randsk = str(tokens.get("randsk") or "").strip()
         feature_surl = feature[1:] if str(feature or "").startswith("1") else str(feature or "").strip()
         if root:
             query_payload = {
@@ -3300,14 +3359,17 @@ class BaiduNetdiskService:
             "shareid": shareid,
             "share_uk": str(item.get("share_uk") or "").strip(),
             "bdstoken": str(item.get("bdstoken") or "").strip(),
-            "randsk": randsk or self._cookie_value(cookie, "BDCLND"),
+            # randsk 只允许来自本分享自身（item 自带或下面按需换取）。
+            # 回落到全局 cookie 的 BDCLND 会拿到**别的分享**的凭证，
+            # 百度返回 -9 / 200025，被上层误判成「提取码错误」。
+            "randsk": randsk,
             "sign": str(item.get("share_sign") or "").strip(),
             "timestamp": str(item.get("share_timestamp") or "").strip(),
             "tokens": {
                 "bdstoken": str(item.get("bdstoken") or "").strip(),
                 "shareid": shareid,
                 "share_uk": str(item.get("share_uk") or "").strip(),
-                "randsk": randsk or self._cookie_value(cookie, "BDCLND"),
+                "randsk": randsk,
             },
         }
         if shorturl and (not context["shareid"] or not context["share_uk"]):
@@ -3321,6 +3383,22 @@ class BaiduNetdiskService:
                 "share_uk": context["share_uk"],
                 "randsk": context["randsk"],
             })
+        if not context["randsk"]:
+            # 缺 randsk 时按提取码现取一份本分享专属凭证，不再回落到全局 BDCLND。
+            pass_code = str(item.get("pass_code") or "").strip() or self._pass_code_from_share_url(share_url)
+            resolved = await self._resolve_share_randsk(
+                feature=shorturl,
+                pass_code=pass_code,
+                cookie=cookie,
+                share_url=share_url,
+            )
+            if resolved:
+                context["randsk"] = resolved
+                context["tokens"]["randsk"] = resolved
+                context["cookie"] = self._merge_cookie_header(cookie, {"BDCLND": resolved})
+                # 把自愈结果写回缓存 item，后续行不必重复换票。
+                with contextlib.suppress(Exception):
+                    item["randsk"] = resolved
         return context
 
     async def _collect_share_folder_files(self, context: Dict[str, Any], folder: Dict[str, Any], depth: int = 0) -> List[Dict[str, Any]]:
@@ -5416,7 +5494,9 @@ class BaiduNetdiskService:
             raise BaiduNetdiskError("百度分享转存缺少 fs_id")
         shareid = str(row.get("share_numeric_id") or "").strip()
         share_uk = str(row.get("share_uk") or "").strip()
-        randsk = str(row.get("randsk") or "").strip() or self._cookie_value(cookie, "BDCLND")
+        # 不能回落全局 BDCLND：那是「最后一个预览过的分享」的凭证，
+        # 串用到别的分享只会拿到 sekey 不匹配的 -9 / 200025。
+        randsk = str(row.get("randsk") or "").strip()
         bdstoken = str(row.get("bdstoken") or "").strip()
         shorturl = str(row.get("shorturl") or row.get("share_id") or "").strip()
         if shorturl and not shorturl.startswith("1"):
