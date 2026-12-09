@@ -1,6 +1,6 @@
 {
   "name": "kikoerumanager-frontend",
-  "version": "2.6.78",
+  "version": "2.6.79",
   "description": "KikoeruManager Web UI",
   "type": "module",
   "scripts": {

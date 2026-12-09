@@ -2,6 +2,19 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.79（2026-12-09）
+
+### 修复
+- **降权运行后 `/api/config` 等接口直接 500（v2.6.78 引入的回归）**：v2.6.78 开始真正支持 `PUID` / `PGID`，应用以宿主普通账号（Unraid 是 `nobody` 99:100）运行。但 `library_manager._stats_cache_file_path()` / `_stats_log_file_path()` 是用模块文件路径往上三级推导 `project_root` 再拼 `data` 目录的——容器内模块路径是 `/app/app/core/library_manager.py`，往上三级正好是 `/`，于是它去 `os.makedirs('/data')`。root 运行时有写权限，所以这个 bug 一直潜伏；一旦降权，`mkdir /data` 抛 `PermissionError: [Errno 13] Permission denied: '/data'`，`/api/config` 与 `/api/library/libraries` 全部 500。现改为优先读 `DATA_PATH`（容器里固定 `/app/data`），与 `app_logging`、`download_inbox_service` 等模块统一解析顺序，未设置时才回退源码树 `data`。
+- **降权后百度网盘无法登录 / 无法调起 BaiduPCS-Go**：`baidu_netdisk_service` 的 `_config_dir()` 与 `_official_login_profile_dir()` 固定用「仓库根 + `.runtime`」，容器内即 `/app/.runtime`。`/app` 属 root 且不可写，降权身份连目录都建不出来，BaiduPCS-Go 配置目录与官方登录浏览器 profile 一并失败。现抽出 `_runtime_root()`，优先 `DATA_PATH` → `<DATA_PATH>/.runtime`，未设置才回退原位置。
+- **全新部署（空的配置目录）启动后读不到自己的配置**：`config.yaml` 由入口脚本在数据库迁移阶段以 root 生成，权限 `600`、属主 `root:root`；随后应用降权 exec，读自己刚写的配置就 `Permission denied`，日志里出现「配置文件加载失败，使用默认配置」，等于设置全部没生效。根因是 `prepare_runtime_identity` 的 chown 发生在迁移**之前**，迁移新生成的文件没人再转属主。现新增 `finalize_runtime_ownership()`，在 `run_as_app_identity` 之前补一次 `chown -R`（`/app/postgres` 仍然排除，否则内置 PostgreSQL 会拒绝启动）。已有部署因为配置文件早就存在、且早已被前一轮转过属主，所以看不到这个问题——它只在新装或换空挂载目录时触发。
+
+### 已知限制
+- `finalize_runtime_ownership` 只覆盖 `/app/data` 与 `/app/config` 两个目录。若把 `storage.temp_path` 等其它路径挂到容器内别处，仍需在宿主机侧保证属主正确。
+- 本次三处修复都只针对「容器降权运行」这一路径，root 运行（`PUID=0`）行为与之前完全一致。
+
+---
+
 ## v2.6.78（2026-12-08）
 
 ### 修复
