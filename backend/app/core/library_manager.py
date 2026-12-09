@@ -201,20 +201,35 @@ def _config_file_path() -> str:
     return os.path.abspath(get_config_file_path())
 
 
-def _stats_cache_file_path() -> str:
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.abspath(os.path.join(current_dir, "..", "..", ".."))
-    data_dir = os.path.join(project_root, "data")
+def _stats_data_dir() -> str:
+    """库存统计缓存目录。
+
+    优先 ``DATA_PATH``（容器里固定是 ``/app/data``），与 ``app_logging`` /
+    ``download_inbox_service`` 等模块保持同一套解析顺序；只有未设置时才
+    退回源码树旁的 ``data`` 目录。
+
+    历史缺陷：这里曾直接按 ``__file__`` 往上三级推导 ``project_root``，
+    容器内模块路径是 ``/app/app/core/library_manager.py``，三级就是 ``/``，
+    于是降权运行（PUID/PGID）后去 ``os.makedirs('/data')`` 撞权限，
+    ``/api/config`` 直接 500。root 运行时因为有写权限才一直没暴露。
+    """
+    configured = str(os.environ.get("DATA_PATH") or "").strip()
+    if configured:
+        data_dir = os.path.abspath(configured)
+    else:
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        project_root = os.path.abspath(os.path.join(current_dir, "..", "..", ".."))
+        data_dir = os.path.join(project_root, "data")
     os.makedirs(data_dir, exist_ok=True)
-    return os.path.join(data_dir, "library_stats_cache.json")
+    return data_dir
+
+
+def _stats_cache_file_path() -> str:
+    return os.path.join(_stats_data_dir(), "library_stats_cache.json")
 
 
 def _stats_log_file_path() -> str:
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.abspath(os.path.join(current_dir, "..", "..", ".."))
-    data_dir = os.path.join(project_root, "data")
-    os.makedirs(data_dir, exist_ok=True)
-    return os.path.join(data_dir, "library_stats.log")
+    return os.path.join(_stats_data_dir(), "library_stats.log")
 
 
 def _gb(value: int) -> float:
