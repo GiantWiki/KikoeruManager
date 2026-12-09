@@ -63,6 +63,20 @@ prepare_runtime_identity() {
   chown -R "$APP_UID:$APP_GID" /app/data /app/config 2>/dev/null || true
 }
 
+finalize_runtime_ownership() {
+  # 迁移与首次启动准备阶段以 root 运行，可能新建 config.yaml / 数据文件。
+  #
+  # 这些新文件的属主是 root 且 config.yaml 是 600，降权后的应用进程读不了自己
+  # 刚写下的配置——全新部署（空挂载目录）必然踩到，已有部署因为文件早就在、
+  # 且早已被前一次 prepare_runtime_identity 转过属主才看不出来。
+  #
+  # 所以在真正 exec 应用前再补一次转属主，覆盖前一轮之后新生成的文件。
+  if [[ "$APP_UID" == "0" && "$APP_GID" == "0" ]]; then
+    return
+  fi
+  chown -R "$APP_UID:$APP_GID" /app/data /app/config 2>/dev/null || true
+}
+
 run_as_app_identity() {
   if [[ "$APP_UID" == "0" && "$APP_GID" == "0" ]]; then
     exec "$@"
@@ -209,4 +223,6 @@ fi
 # umask 必须在应用进程里生效：7zz / aria2 / 复制链路用它决定新建文件与目录的权限位。
 # 默认 0002 = 组可写，配合 PUID/PGID 让同组（如 unraid 的 users）能直接改名 / 删除。
 umask "$APP_UMASK"
+# 迁移阶段（root）可能新建了 config.yaml / 数据目录，补一次转属主再降权。
+finalize_runtime_ownership
 run_as_app_identity "$@"
