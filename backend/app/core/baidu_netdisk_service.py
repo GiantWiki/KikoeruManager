@@ -515,10 +515,24 @@ class BaiduNetdiskService:
         configured = str(getattr(cfg, "config_dir", "") or "").strip()
         if configured:
             return os.path.abspath(configured)
-        return os.path.abspath(str(self._repo_root() / ".runtime" / "baidu_netdisk_pcsgo"))
+        return os.path.abspath(str(self._runtime_root() / "baidu_netdisk_pcsgo"))
 
     def _official_login_profile_dir(self) -> str:
-        return os.path.abspath(str(self._repo_root() / ".runtime" / "baidu_netdisk_login_browser"))
+        return os.path.abspath(str(self._runtime_root() / "baidu_netdisk_login_browser"))
+
+    def _runtime_root(self) -> Path:
+        """运行时私有目录根：优先 ``DATA_PATH``，否则源码树下的 ``.runtime``。
+
+        历史缺陷：这里固定用 ``_repo_root() / ".runtime"``，容器内解析成
+        ``/app/.runtime``。容器以 root 运行时能写，一旦按 PUID/PGID 降权，
+        ``/app`` 属 root 且不可写，百度网盘的 BaiduPCS-Go 配置目录与
+        官方登录浏览器 profile 都会创建失败。改走 ``/app/data``（entrypoint
+        已把它 chown 给运行身份）后与其它模块的落盘位置保持一致。
+        """
+        data_path = str(os.environ.get("DATA_PATH") or "").strip()
+        if data_path:
+            return Path(data_path).resolve() / ".runtime"
+        return self._repo_root() / ".runtime"
 
     def _repo_root(self) -> Path:
         return Path(__file__).resolve().parents[3]
