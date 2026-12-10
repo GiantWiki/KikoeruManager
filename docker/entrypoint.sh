@@ -61,6 +61,94 @@ prepare_runtime_identity() {
   # 只有应用自己写的数据目录需要转属主；/app/postgres 必须保持 postgres 属主，
   # 否则内置 PostgreSQL 会因为数据目录属主被改而拒绝启动。
   chown -R "$APP_UID:$APP_GID" /app/data /app/config 2>/dev/null || true
+
+  # 业务卷（/input 等）是宿主机挂载，通常保持宿主属主，不做整卷 chown——大库存上
+  # 递归改写属主会跑很久。但旧版本以 root 运行时，下载器会在下载根下留下自己的
+  # 控制目录（aria2 会话、百度网盘暂存），这些目录降权后既进得去又写不了。
+  # 只针对这两个已知目录做定向修正，不递归整个业务卷。
+  repair_download_control_dirs
+}
+
+repair_download_control_dirs() {
+  # 下载器控制目录的属主修正：只改已知的两个目录，不递归整个业务卷。
+  #
+  # 为什么需要：v2.6.78 引入 PUID/PGID 降权后，旧版本以 root 建出的
+  # ``/input/.aria2-rpc`` / ``/input/.baidu-netdisk-staging`` 变成「能进去、不能写」，
+  # 写会话文件或建暂存目录直接撞 ``[Errno 13] Permission denied``。
+  # 代码侧已把 aria2 会话文件迁到 DATA_PATH；百度网盘暂存必须留在同卷（要和最终
+  # 目录做原子改名，跨卷会退化成整文件复制），所以这里补一次属主。
+  if [[ "$APP_UID" == "0" && "$APP_GID" == "0" ]]; then
+    return
+  fi
+
+  local -a download_roots=()
+  local candidate
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] && download_roots+=("$candidate")
+  done < <(resolve_download_roots)
+
+  local root control_dir
+  for root in "${download_roots[@]}"; do
+    for control_dir in "$root/.aria2-rpc" "$root/.baidu-netdisk-staging"; do
+      if [[ -d "$control_dir" ]]; then
+        chown -R "$APP_UID:$APP_GID" "$control_dir" 2>/dev/null || true
+      fi
+    done
+  done
+}
+
+resolve_download_roots() {
+  # 下载根可能被用户在配置里改过，不能只认 /input。
+  #
+  # 取值顺序与后端一致：http_downloader.download_root 优先，空则以 storage.input_path
+  # 兜底（http_download_service._download_root）。只接受绝对路径：配置里的相对
+  # ``input`` 是相对应用工作目录的，shell 这边无法等价解析，硬猜会 chown 到错的目录。
+  # 解析失败不算致命——退化成只用文档默认的 /input。
+  echo "/input"
+  local config_file="${CONFIG_PATH:-/app/config/config.yaml}"
+  if [[ ! -f "$config_file" ]] || ! command -v python >/dev/null 2>&1; then
+    return 0
+  fi
+  local extra
+  extra=$(python - "$config_file" <<'PY' 2>/dev/null || true
+import sys
+
+try:
+    import yaml
+except Exception:
+    raise SystemExit(0)
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+except Exception:
+    raise SystemExit(0)
+
+if not isinstance(data, dict):
+    raise SystemExit(0)
+
+storage = data.get("storage") or {}
+http_cfg = data.get("http_downloader") or {}
+
+
+def _absolute(value):
+    return value.strip() if isinstance(value, str) and value.strip().startswith("/") else ""
+
+
+# 与 http_download_service._download_root 保持一致：download_root 优先，
+# 只有它为空（或不是绝对路径）时才回落到 storage.input_path。
+download_root = _absolute(http_cfg.get("download_root")) if isinstance(http_cfg, dict) else ""
+if not download_root and isinstance(storage, dict):
+    download_root = _absolute(storage.get("input_path"))
+if download_root:
+    print(download_root)
+PY
+)
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && echo "$line"
+  done <<< "$extra"
+  return 0
 }
 
 finalize_runtime_ownership() {

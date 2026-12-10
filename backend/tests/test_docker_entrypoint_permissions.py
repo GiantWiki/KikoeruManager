@@ -144,6 +144,69 @@ def test_dockerfile_installs_setpriv(entrypoint_text: str) -> None:
         "Dockerfile 未显式安装 util-linux，setpriv 不可用会导致 PUID/PGID 彻底失效"
     )
 
+def test_download_control_dirs_are_repaired_without_whole_volume_chown(
+    entrypoint_text: str,
+) -> None:
+    """下载根下的控制目录要补属主，但不能对这一整卷做递归 chown。
+
+    背景：v2.6.78 引入 PUID/PGID 降权后，旧版本以 root 建出的
+    ``/input/.aria2-rpc``（aria2 会话文件）与 ``/input/.baidu-netdisk-staging``
+    （百度网盘暂存）变成「能进去、不能写」，写会话文件直接
+    ``[Errno 13] Permission denied: '/input/.aria2-rpc/session.txt'``。
+    代码侧已把会话文件迁到 DATA_PATH，但降权后的存量目录仍要修一次属主。
+
+    约束：/input 是宿主机挂载的业务卷，可能有几十万条目；只有 chown 控制目录，
+    绝不对整卷 ``chown -R``，否则容器启动会长时间卡在改属主上。
+    下载根也不能写死 /input：用户可以在配置里改 ``download_root``。
+    """
+    code = "\n".join(_code_lines(entrypoint_text))
+    assert "repair_download_control_dirs" in code, (
+        "没有下载器控制目录的属主修正函数"
+    )
+    assert ".aria2-rpc" in code, "修正逻辑没有覆盖 aria2 会话目录"
+    assert ".baidu-netdisk-staging" in code, "修正逻辑没有覆盖百度网盘暂存目录"
+
+    # chown -R 的目标只能是两类：固定的应用数据目录，或循环变量 $control_dir。
+    # $control_dir 的唯一来源必须同时列出两个控制目录字面量——否则它可能是下载根本身。
+    literal_targets = ("/app/data", "/app/config", '"$control_dir"')
+    for line in code.splitlines():
+        if "chown -R" not in line or "APP_UID" not in line:
+            continue
+        assert any(target in line for target in literal_targets), (
+            f"chown -R 目标不在白名单内，可能波及整个业务卷: {line.strip()}"
+        )
+        assert not re.search(r'chown -R "\$APP_UID:\$APP_GID" "\$download_root"\s', line), (
+            f"不要对下载根做递归 chown: {line.strip()}"
+        )
+
+    # $control_dir 必须在同一个字面量集合上迭代，不能让别处赋值污染它。
+    loop_lines = [ln for ln in code.splitlines() if "for control_dir in" in ln]
+    assert loop_lines, "没有找到 control_dir 的迭代来源"
+    for line in loop_lines:
+        assert ".aria2-rpc" in line and ".baidu-netdisk-staging" in line, (
+            f"control_dir 只能来自两个控制目录，不能来自下载根本身: {line.strip()}"
+        )
+    assignments = [ln for ln in code.splitlines() if re.search(r'^\s*control_dir=', ln)]
+    assert not assignments, (
+        f"control_dir 不应被单独赋值，只能由 for 循环提供: {assignments[0].strip()}"
+    )
+
+
+def test_download_root_is_resolved_from_config(entrypoint_text: str) -> None:
+    """下载根必须能读用户配置，而不是只认 /input。"""
+    code = "\n".join(_code_lines(entrypoint_text))
+    assert "resolve_download_roots" in code, "没有解析下载根的函数"
+    assert re.search(r'CONFIG_PATH:-/app/config/config\.yaml', code), (
+        "解析下载根时应使用 CONFIG_PATH，默认 /app/config/config.yaml"
+    )
+    assert "http_downloader" in code and "download_root" in code, (
+        "解析下载根时必须读 http_downloader.download_root"
+    )
+    assert "input_path" in code, (
+        "download_root 为空时必须以 storage.input_path 兜底（与后端 _download_root 一致）"
+    )
+
+
 def test_no_login_shell_for_single_string_command(entrypoint_text: str) -> None:
     """单字符串命令不能用 ``bash -lc``。
 

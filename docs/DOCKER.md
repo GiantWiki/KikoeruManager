@@ -120,6 +120,27 @@ docker run -d \
 chown -R 99:100 /mnt/user/SoundWork/库存
 ```
 
+### Q: 升级后 PikPak / 百度网盘下载报 `[Errno 13] Permission denied: '/input/.aria2-rpc/session.txt'`
+
+这是从「以 root 运行」切到 `PUID` / `PGID` 的**一次性遗留问题**，不是下载器坏了：
+
+- 旧版本以 root 运行时，aria2 把会话文件写在 `/input/.aria2-rpc/session.txt`，
+  百度网盘把暂存目录建在 `/input/.baidu-netdisk-staging`。
+- 降权后进程身份变了，这些目录仍是 `root` 属主：能进去（`755` 给了 `x`），但写不了。
+- 新版本已经处理：aria2 会话文件改到 `DATA_PATH`（`/app/data`）下，
+  容器启动时也会对上面两个目录补一次属主。
+
+如果仍报错（例如下载根不在默认位置、或容器启动时目录还不存在），在宿主机补一次属主即可：
+
+```bash
+# 把 /mnt/user/下载目录 换成你的下载根；只改这两个目录，不要递归整卷
+chown -R 99:100 /mnt/user/下载目录/.aria2-rpc
+chown -R 99:100 /mnt/user/下载目录/.baidu-netdisk-staging
+```
+
+> 注意：`/input` 通常是宿主机挂载的业务卷，容器**不会**对它做递归 `chown`
+> （几十万条目会让启动长时间卡在改属主上）。只有上面这两个控制目录会被自动修正。
+
 ### Q: 文件权限问题
 
 先确认容器内进程身份：

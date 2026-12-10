@@ -5638,6 +5638,92 @@ class HttpDownloadService:
         pikpak_limit = max(1, int(getattr(cfg, "pikpak_max_concurrent_downloads", 6) or 6))
         return min(32, max(general_limit, pikpak_limit))
 
+    def _aria2_state_roots(self) -> List[str]:
+        """aria2 控制态目录的候选根，按优先级排序。
+
+        会话文件不是用户数据，是下载器自己的内部状态，不能落在业务卷上。
+        历史缺陷：这里曾把 ``.aria2-rpc`` 直接建在 ``download_root`` 下（默认 ``/input``）。
+        v2.6.78 支持 ``PUID`` / ``PGID`` 降权后，``docker/entrypoint.sh`` 只把
+        ``/app/data`` 与 ``/app/config`` 转给宿主用户，业务卷 ``/input`` 仍保持 root 属主，
+        于是旧版本以 root 建出的 ``/input/.aria2-rpc`` 变成「能进入、不能写」，
+        ``session.txt`` 一写就撞 ``[Errno 13] Permission denied``。
+
+        候选顺序与 ``library_manager._stats_data_dir`` / ``baidu_netdisk_service._runtime_root``
+        一致：优先 ``DATA_PATH``（Dockerfile 固定 ``/app/data``，entrypoint 已转过属主），
+        其次 ``storage.temp_path``；下载根只作最后兜底，它本身就是出问题的那一块。
+        """
+        candidates: List[str] = []
+        configured = str(os.environ.get("DATA_PATH") or "").strip()
+        if configured:
+            candidates.append(os.path.abspath(configured))
+        temp_root = str(self._storage_temp_root() or "").strip()
+        if temp_root:
+            candidates.append(os.path.abspath(temp_root))
+        candidates.append(self._download_root())
+        # 去重但保持顺序：DATA_PATH 与 temp_path 可能被配成同一个目录。
+        ordered: List[str] = []
+        for candidate in candidates:
+            if candidate not in ordered:
+                ordered.append(candidate)
+        return ordered
+
+    def _aria2_session_file(self) -> str:
+        """准备 aria2 会话文件，返回其绝对路径。
+
+        aria2 的 ``--input-file`` 要求文件存在，所以这里必须先把控制目录和文件建出来。
+        按候选根依次尝试，用第一个真正建得出来的；全部失败时才抛带处置建议的
+        ``HttpDownloadError``，而不是让裸 ``OSError`` 冒到任务失败信息里变成一句
+        没有上下文的 ``[Errno 13]``。
+        """
+        attempted: List[str] = []
+        last_error: Optional[OSError] = None
+        for root in self._aria2_state_roots():
+            session_dir = os.path.join(root, ".aria2-rpc")
+            session_file = os.path.join(session_dir, "session.txt")
+            attempted.append(session_dir)
+            try:
+                os.makedirs(session_dir, exist_ok=True)
+                Path(session_file).touch(exist_ok=True)
+            except OSError as exc:
+                last_error = exc
+                continue
+            if len(attempted) > 1:
+                logger.info(
+                    "[HTTP下载诊断] aria2 会话目录已回退到 %s（首选根不可写）", session_dir
+                )
+            self._migrate_legacy_aria2_session(session_file)
+            return session_file
+        raise HttpDownloadError(
+            f"无法创建 aria2 会话目录（已尝试 {', '.join(attempted)}）。该目录属于下载器"
+            f"内部状态，不应放在库存 / 输入卷上：Docker 部署请确认已设置 PUID / PGID 且 "
+            f"DATA_PATH（容器内 /app/data）挂载可写；宿主机侧可对上述目录执行 "
+            f"chown -R <PUID>:<PGID> 后重试。最后一次错误: {last_error}"
+        ) from last_error
+
+    def _migrate_legacy_aria2_session(self, session_file: str) -> None:
+        """把旧位置（download_root 下）的会话文件搬过来，尽力而为。
+
+        会话文件只记录未完成下载的 URI，靠它让 aria2 重启后接着下。历史部署里它被
+        建在 ``/input/.aria2-rpc``，降权后既写不进也删不掉；这里读得到就接管一次，
+        读不到就跳过——不能让迁移失败挡住真正的下载。
+        """
+        try:
+            if os.path.getsize(session_file) > 0:
+                return
+        except OSError:
+            return
+        legacy_file = os.path.join(self._download_root(), ".aria2-rpc", "session.txt")
+        if os.path.abspath(legacy_file) == os.path.abspath(session_file):
+            return
+        try:
+            if not os.path.exists(legacy_file) or os.path.getsize(legacy_file) <= 0:
+                return
+            shutil.copyfile(legacy_file, session_file)
+            logger.info("[HTTP下载诊断] 已接管旧位置的 aria2 会话文件: %s", legacy_file)
+        except OSError:
+            # 旧文件属主可能是 root，读不到是预期情况，静默跳过即可。
+            return
+
     async def _ensure_daemon(self) -> Aria2Daemon:
         async with self._daemon_lock:
             if self._daemon and self._daemon.process.poll() is None:
@@ -5645,10 +5731,8 @@ class HttpDownloadService:
             cfg = self._config()
             port = self._find_free_port()
             secret = secrets.token_urlsafe(24)
-            session_dir = os.path.join(self._download_root(), ".aria2-rpc")
-            os.makedirs(session_dir, exist_ok=True)
-            session_file = os.path.join(session_dir, "session.txt")
-            Path(session_file).touch(exist_ok=True)
+            # 会话文件属于下载器内部状态，不能建在业务卷（默认 /input）上。
+            session_file = self._aria2_session_file()
             command = [
                 str(getattr(cfg, "aria2_path", "") or "aria2c"),
                 "--enable-rpc=true",

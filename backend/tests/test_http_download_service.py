@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 import types
 
@@ -259,6 +260,119 @@ async def test_aria2_daemon_uses_shared_write_cache_and_throttled_checkpoints(mo
     assert "--disk-cache=64M" in commands[0]
     assert "--auto-save-interval=30" in commands[0]
     assert "--save-session-interval=30" in commands[0]
+
+
+@pytest.mark.asyncio
+async def test_aria2_session_file_lives_under_data_path_not_download_root(monkeypatch, tmp_path):
+    """会话文件必须落在 DATA_PATH 下，不能落在业务卷（默认 /input）里。
+
+    回归场景：v2.6.78 支持 PUID/PGID 降权后，entrypoint 只把 /app/data 与 /app/config
+    转给宿主用户，业务卷 /input 仍是 root 属主。旧版本以 root 建出的
+    /input/.aria2-rpc 于是变成「能进入、不能写」，写 session.txt 直接
+    [Errno 13] Permission denied。
+    """
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    monkeypatch.setenv("DATA_PATH", str(data_root))
+    bind_config(monkeypatch, tmp_path)
+    service = HttpDownloadService()
+    commands = []
+    process = types.SimpleNamespace(poll=lambda: None)
+
+    def start(command, **kwargs):
+        commands.append(command)
+        return process
+
+    async def ready(daemon, method, params):
+        return {"version": "1.37.0"}
+
+    monkeypatch.setattr("app.core.http_download_service.subprocess.Popen", start)
+    monkeypatch.setattr(service, "_rpc_call_raw", ready)
+
+    await service._ensure_daemon()
+
+    expected = str(data_root.resolve() / ".aria2-rpc" / "session.txt")
+    assert Path(expected).exists()
+    assert commands[0][commands[0].index("--input-file") + 1] == expected
+    assert commands[0][commands[0].index("--save-session") + 1] == expected
+    # --dir 仍是业务下载根，只有控制态被搬走。
+    assert commands[0][commands[0].index("--dir") + 1] == service._download_root()
+    assert not (tmp_path / "downloads" / ".aria2-rpc").exists()
+
+
+@pytest.mark.asyncio
+async def test_aria2_session_file_falls_back_to_temp_path_without_data_path(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATA_PATH", raising=False)
+    cfg = bind_config(monkeypatch, tmp_path)
+    service = HttpDownloadService()
+
+    session_file = service._aria2_session_file()
+
+    assert session_file == str(Path(cfg.storage.temp_path).resolve() / ".aria2-rpc" / "session.txt")
+
+
+@pytest.mark.asyncio
+async def test_aria2_session_dir_permission_error_is_actionable(monkeypatch, tmp_path):
+    """建控制目录失败时不能只抛一句裸 [Errno 13]，要给处置建议。"""
+    monkeypatch.delenv("DATA_PATH", raising=False)
+    bind_config(monkeypatch, tmp_path)
+    service = HttpDownloadService()
+
+    def deny(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("app.core.http_download_service.os.makedirs", deny)
+
+    with pytest.raises(HttpDownloadError) as captured:
+        await service._ensure_daemon()
+
+    message = str(captured.value)
+    assert "无法创建 aria2 会话目录" in message
+    assert "PUID" in message
+    assert "Permission denied" in message
+
+
+@pytest.mark.asyncio
+async def test_aria2_session_file_adopts_legacy_session_from_download_root(monkeypatch, tmp_path):
+    """旧部署把会话文件留在 download_root 下，读得到就接管，读不到也不能挡住下载。"""
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    monkeypatch.setenv("DATA_PATH", str(data_root))
+    bind_config(monkeypatch, tmp_path)
+    service = HttpDownloadService()
+
+    legacy_dir = tmp_path / "downloads" / ".aria2-rpc"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "session.txt").write_text("https://example.com/a.zip\n", encoding="utf-8")
+
+    session_file = service._aria2_session_file()
+
+    assert Path(session_file).read_text(encoding="utf-8") == "https://example.com/a.zip\n"
+
+
+@pytest.mark.asyncio
+async def test_aria2_session_file_falls_back_when_data_path_is_not_writable(monkeypatch, tmp_path):
+    """DATA_PATH 不可写时要自动降到 temp_path，而不是让整条下载链路失败。"""
+    blocked = tmp_path / "blocked-data"
+    blocked.mkdir()
+    monkeypatch.setenv("DATA_PATH", str(blocked))
+    cfg = bind_config(monkeypatch, tmp_path)
+    service = HttpDownloadService()
+
+    original = os.makedirs
+    blocked_prefix = str(blocked.resolve())
+
+    def selective_deny(path, *args, **kwargs):
+        if str(path).startswith(blocked_prefix):
+            raise PermissionError(13, "Permission denied")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr("app.core.http_download_service.os.makedirs", selective_deny)
+
+    session_file = service._aria2_session_file()
+
+    assert session_file == str(Path(cfg.storage.temp_path).resolve() / ".aria2-rpc" / "session.txt")
+    assert Path(session_file).exists()
 
 
 @pytest.mark.parametrize("source", ["http", "gofile", "pikpak", "google_drive", "onedrive", "transferit"])
