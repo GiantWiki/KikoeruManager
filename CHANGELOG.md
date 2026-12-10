@@ -2,6 +2,24 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.80（2026-12-10）
+
+### 修复
+- **PikPak / HTTP 外链下载报 `[Errno 13] Permission denied: '/input/.aria2-rpc/session.txt'`（v2.6.78 引入）**：aria2 的会话文件属于下载器**内部状态**，不该和用户数据一起放在业务卷上，但代码一直把 `.aria2-rpc` 建在下载根（默认 `/input`）下。v2.6.78 支持 `PUID` / `PGID` 降权后，入口脚本只把 `/app/data` 与 `/app/config` 转给宿主用户，业务卷仍是 root 属主；旧版本以 root 建出的 `/input/.aria2-rpc` 于是变成「能进入、不能写」，`Path(session_file).touch()` 直接抛 EACCES，整条下载任务失败。现改为按 `DATA_PATH` → `storage.temp_path` → 下载根 的顺序寻找可写位置，首个成功即用；全部失败时抛出带处置建议的明确错误，而不是把裸 errno 冒成任务失败原因。同时接管旧位置的会话文件（旧文件属主是 root，读不到就跳过，不阻塞下载）。
+- **升级后百度网盘下载报 `[Errno 13] Permission denied`**：暂存目录 `.baidu-netdisk-staging` 必须留在下载根下（下载完成要与最终目录做 `os.replace`，同卷才能原子改名，搬到 `/app/data` 会退化成跨卷整文件复制），所以不能像 aria2 那样换位置。入口脚本改为在启动时对下载根下的 `.aria2-rpc` / `.baidu-netdisk-staging` 两个已知控制目录定向补属主——只改这两个目录，不递归整个业务卷（大库存上递归 chown 会让启动长时间卡住）；代码侧在建目录失败时也改为抛出带处置建议的错误。
+- **旧版本下载控制目录「能进入、不能写」，且无法自愈**：旧版本以 root 建出的目录属主是 root、权限 755，降权进程既写不进也删不掉。现在入口脚本会在降权前修正，宿主机不再需要手工 chown（文档仍保留手工处置办法作为兜底）。
+
+### 修复（百度网盘，同批）
+- **一次重试把每个下载文件多算出一行**：`_download_row_identity` 的 `selection_key` 摘要里掺入了 `pass_code` / `share_url` / `name`，而这三者分别在脱敏、URL 掩码、自定义改名后发生变化，同一个文件在两轮之间算出不同 key，gid 漂移导致 `merge_download_attempt_rows` 按身份合并不上。现优先用解析阶段生成、且不会被脱敏剥离的 `share_id` 做摘要；没有 `share_id` 的历史任务保留原口径以维持已有落库 key 有效。
+- **「重试一下，改名就丢了」**：`_retry_item_from_failed_rows` 会 pop 掉 `custom_group_folder` / `custom_name` / `custom_filename`，而 `_build_download_file_rows` 是重试时唯一重新套用自定义改名的入口，导致重试后文件名退回百度网盘原名。现已保留这些字段——`_filename_with_extract_password` 本身做了幂等判断，重复套用不会产生 `RJ01690838(aiyu)(aiyu)`。
+- **同任务多行落到同一目标路径时文件互相覆盖、最终丢失**：下载中转文件原按 `f"{target_path}.kikoerumanager-moving-{task.id}"` 命名，分享内同名文件或自定义改名撞名时两行共用同一临时文件，各自 `finally` 还会删掉对方正在写入的文件。现把行身份折进后缀，每行独立。
+- **百度返回业务级瞬时错误（`请求超时` / `请求过于频繁` / `系统繁忙` 等）直接判失败**：以前只认 `requests` 层异常与 5xx，百度以 `errno + errmsg` 形式返回的瞬时故障会直接把文件标 failed，一次网络抖动就要人工点重试。现补 `asyncio.TimeoutError` 与业务消息/错误码识别——转存走 `ondup=overwrite`，重试幂等。
+
+### 工程
+- 新增 entrypoint 下载控制目录属主修正的权限契约测试，以及百度网盘 selection_key 稳定性 / 重试保留改名 / 中转文件每行唯一 / 瞬时错误重试的回归测试。
+
+---
+
 ## v2.6.79（2026-12-09）
 
 ### 修复
