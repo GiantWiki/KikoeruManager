@@ -623,6 +623,24 @@ class BaiduNetdiskService:
         existing = str(item.get("selection_key") or "").strip()
         if existing:
             return existing
+        share_id = str(item.get("share_id") or "").strip()
+        if share_id:
+            # share_id 在解析阶段生成（见 _parse_share 系列入口），且
+            # sanitize_baidu_netdisk_item 不会剥离它，是唯一能同时跨
+            # 「预览 → 落库脱敏 → 重试重建下载行」保持不变的分享身份。
+            #
+            # 不能再把 pass_code / share_url / name 掺进摘要：
+            # - pass_code 会被 sanitize_baidu_netdisk_item 直接 pop 掉；
+            # - share_url 会被 mask_http_download_url 掩成 query=***；
+            # - 下载行上的 name 已经是套过自定义改名与密码模板的落地名。
+            # 一旦掺进去，同一个文件在两轮之间就会算出不同的 selection_key，
+            # gid 随之漂移，merge_download_attempt_rows 按身份合并不上，
+            # 一次重试就把每个文件多算出一行（8 行 = 4 原 + 4 重试）。
+            digest = hashlib.sha1(
+                f"{BAIDU_NETDISK_PLATFORM}\n{share_id}".encode("utf-8", errors="ignore")
+            ).hexdigest()[:16]
+            return f"{BAIDU_NETDISK_PLATFORM}:{digest}"
+        # 历史任务可能没有 share_id：保持原有口径，避免已有落库 key 失效。
         parts = [
             BAIDU_NETDISK_PLATFORM,
             str(item.get("share_id") or ""),
@@ -799,9 +817,12 @@ class BaiduNetdiskService:
     def _retry_item_from_failed_rows(self, source_item: Dict[str, Any], failed_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         retry_item = dict(source_item or {})
         retry_files = [self._retry_share_file_from_failed_row(row) for row in failed_rows if isinstance(row, dict)]
-        retry_item.pop("custom_group_folder", None)
-        retry_item.pop("custom_name", None)
-        retry_item.pop("custom_filename", None)
+        # 这里不能 pop 掉 custom_group_folder / custom_name / custom_filename：
+        # _build_download_file_rows 是重试时唯一重新套用自定义改名的入口，而
+        # _filename_with_extract_password 已经做了幂等判断（名字里带过密码标记
+        # 就不再追加），重复套用不会产生 RJ01690838(aiyu)(aiyu)。
+        # 之前 pop 掉的后果是：重试后文件名悄悄退回百度网盘原名，用户看到
+        # 「重试一下改名就丢了」。
         retry_item["ok"] = True
         retry_item["share_files"] = retry_files
         retry_item["preview_files"] = copy.deepcopy(retry_files)
@@ -3891,9 +3912,9 @@ class BaiduNetdiskService:
         staging_dir = str(metadata.get("staging_dir") or "").strip()
         if not staging_dir:
             staging_parent = self._safe_join(download_root, ".baidu-netdisk-staging")
-            os.makedirs(staging_parent, exist_ok=True)
+            self._prepare_staging_dir(staging_parent)
             staging_dir = os.path.join(staging_parent, task.id)
-        os.makedirs(staging_dir, exist_ok=True)
+        self._prepare_staging_dir(staging_dir)
 
         download_files = await self._build_download_file_rows(items)
         if not download_files:
@@ -4720,12 +4741,60 @@ class BaiduNetdiskService:
             # 响应体解压失败（百度偶发下发与 Content-Encoding 不符的内容）：
             # 发生在解析响应之前、没有写副作用，重试是安全的
             requests.exceptions.ContentDecodingError,
+            asyncio.TimeoutError,
         )):
             return True
         if isinstance(exc, requests.exceptions.HTTPError):
             response = getattr(exc, "response", None)
             return int(getattr(response, "status_code", 0) or 0) in {429, 500, 502, 503, 504}
+        # 百度转存接口经常以 errno + errmsg 的形式返回「请求超时，请稍后再试」
+        # 「当前请求过于频繁，请稍后再试」这类服务端瞬时故障，而不是 HTTP 层异常。
+        # 这类失败没有副作用：转存走 ondup=overwrite，重试是幂等的。
+        # 以前只认 requests 层异常，于是这类业务级瞬时错误会直接判失败，
+        # 一次网络抖动就把整个文件标成 failed，只能靠人工点重试。
+        if isinstance(exc, BaiduNetdiskError):
+            return self._is_transient_baidu_transfer_message(str(exc))
         return False
+
+    @staticmethod
+    def _is_transient_baidu_transfer_message(message: str) -> bool:
+        text = str(message or "").strip().lower()
+        if not text:
+            return False
+        markers = (
+            "请求超时",
+            "稍后再试",
+            "稍后重试",
+            "请重试",
+            "过于频繁",
+            "请求过于频繁",
+            "系统繁忙",
+            "服务器繁忙",
+            "网络繁忙",
+            "网络异常",
+            "连接超时",
+            "读取超时",
+            "timeout",
+            "timed out",
+            "too many requests",
+            "try again later",
+            "busy",
+            "temporarily unavailable",
+        )
+        if any(marker in text for marker in markers):
+            return True
+        # 只带 errno 的瞬时错误码：-6 请求超时、2 系统繁忙、4 请求过于频繁、
+        # 12 请求超时(备用)、31034 请求超时。
+        return any(
+            token in text
+            for token in (
+                "百度分享转存失败 -6",
+                "百度分享转存失败 2",
+                "百度分享转存失败 4",
+                "百度分享转存失败 12",
+                "百度分享转存失败 31034",
+            )
+        )
 
     async def _wait_baidu_transfer_retry(
         self,
@@ -5050,7 +5119,11 @@ class BaiduNetdiskService:
         cookie = self._share_download_cookie(row)
         expected_name = str(row.get("relative_path") or row.get("name") or "").strip()
         expected_size = _safe_int(row.get("total") or row.get("size"))
-        moving_path = f"{target_path}.kikoerumanager-moving-{task.id}"
+        # 临时中转文件必须按「行」而不是按「任务」唯一：同一个任务里可能有多个文件
+        # 落到同一个 target_path（分享里同名文件、或自定义改名后撞名），若共用
+        # f"{target_path}.kikoerumanager-moving-{task.id}"，两行会互相覆盖并在
+        # 各自的 finally 里删掉对方正在写入的中转文件，表现为文件丢失/大小不一致。
+        moving_path = self._download_moving_path_for_row(task, target_path, row)
         pcsgo_path = self._resolve_baidu_pcs_go_path()
         work_root = os.path.join(get_config().storage.temp_path, "baidu_netdisk_pcsgo")
         os.makedirs(work_root, exist_ok=True)
@@ -5330,6 +5403,31 @@ class BaiduNetdiskService:
             started,
             cancel_event,
         )
+
+    def _download_moving_path_for_row(self, task, target_path: str, row: Dict[str, Any]) -> str:
+        """为单行下载生成唯一的临时中转路径。
+
+        同一个任务里多行可能落到同一个 target_path（分享内同名文件，或自定义
+        改名后撞名）。如果中转文件名只带 task.id，两行会改写同一个临时文件：
+        A 写了一半 B 覆盖它，A 校验大小失败；A 的 finally 还会直接删掉 B 正在
+        用的文件，最终表现为「下载成功但文件消失」。这里把行身份折进后缀，
+        保证每行各自独立、互不干扰。
+        """
+        raw = ""
+        if isinstance(row, dict):
+            raw = str(
+                row.get("fs_id")
+                or row.get("relative_path")
+                or row.get("original_relative_path")
+                or row.get("name")
+                or ""
+            ).strip()
+        if not raw:
+            raw = str(row.get("gid") or "") if isinstance(row, dict) else ""
+        digest = hashlib.sha1(
+            f"{task.id}\n{raw}".encode("utf-8", errors="ignore")
+        ).hexdigest()[:8]
+        return f"{target_path}.kikoerumanager-moving-{task.id}-{digest}"
 
     def _remote_temporary_transfer_dir(self, task, row: Optional[Dict[str, Any]] = None) -> str:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -6268,6 +6366,29 @@ class BaiduNetdiskService:
         )
         task.current_step = "已取消"
         task.mark_changed("cancelled")
+
+    def _prepare_staging_dir(self, path: str) -> None:
+        """创建百度网盘下载暂存目录，失败时给出可执行的处置建议。
+
+        暂存目录是**下载数据本身**的中转位置，故意留在 ``download_root``（默认 ``/input``）
+        下：下载完成后它要与最终目录做 ``os.replace``，同卷才能原子改名；搬到
+        ``/app/data`` 会退化成跨卷整文件复制，大文件会慢一个量级。
+
+        代价是它对业务卷的属主有依赖。v2.6.78 支持 ``PUID`` / ``PGID`` 降权后，
+        ``docker/entrypoint.sh`` 只把 ``/app/data`` 与 ``/app/config`` 转给宿主用户，
+        业务卷若仍属 root，这里就会撞 ``[Errno 13] Permission denied``。此时不能像
+        aria2 会话文件那样改位置，只能把原因和处置办法讲清楚，否则用户看到的又是一句
+        没有上下文的 errno。
+        """
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as exc:
+            raise BaiduNetdiskError(
+                f"无法创建百度网盘下载暂存目录 {path}（{exc}）。该目录位于下载根目录下，"
+                "用于同卷原子改名，不能改到 DATA_PATH。Docker 部署请确认下载根挂载对运行身份"
+                "可写：设置 PUID / PGID 后，宿主机侧对该目录执行 "
+                "chown -R <PUID>:<PGID> 后重试。"
+            ) from exc
 
     def _cleanup_completed_staging_dir(self, task, staging_dir: str, download_root: str) -> Dict[str, Any]:
         staging = os.path.abspath(os.path.normpath(str(staging_dir or "")))
