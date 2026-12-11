@@ -2,6 +2,22 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.81（2026-12-11）
+
+### 修复
+- **百度网盘下载仍在报 `[Errno 13] Permission denied`（v2.6.80 修得不彻底）**：v2.6.80 只处理了 aria2 的 `.aria2-rpc` 与暂存目录 `.baidu-netdisk-staging`，但百度网盘还有第三个控制目录——BaiduPCS-Go 的临时工作区 `storage.temp_path/baidu_netdisk_pcsgo`（默认 `/temp/baidu_netdisk_pcsgo`）。它同样由旧版本以 root 建出，降权运行后 `tempfile.mkdtemp` 直接撞 EACCES，下载任务在准备阶段就整体失败。现改为按候选根顺序探测、真正可写才使用：`temp_path` 下（与 `download_root` 同卷，下载完成可 `os.replace` 原子改名）→ `DATA_PATH` 下（入口脚本已转属主，跨卷但保证可写）→ 系统临时目录兜底；全部失败时抛带处置建议的错误，不再把裸 errno 冒成任务失败原因。同一策略一并覆盖 `baidu_netdisk_login`（账号密码登录）与 `baidu_netdisk_quota`（容量查询）。
+- **控制目录权限缺陷反复复发**：v2.6.79 / v2.6.80 都是按「线报发现一个、补一个」的方式修，结果 `asmr_enhanced`、`linked_subtitle_import`、`rj_subtitle_*`、`library_folder_completion`、`filter-recovery` 等一批同类目录始终没被覆盖。现入口脚本改为把代码里所有可能落在业务卷上的控制目录一次性列全，并在 `chown` 之外补 `chmod u+rwX`（降权身份既要能进入也要能写入）。`storage.temp_path` 可能被用户改过，因此不再硬编码 `/temp`，改为优先读配置里的 `storage.temp_path`，只接受绝对路径，解析失败才退化成镜像默认值。
+- **线上实测**：本次部署的容器里，`/temp`、`/input`、`/library`、`/processed`、`/Subtitles`、`/汉化`、`/database`、`/existing` 八个挂载点下共 33 个目录处于「能进入、不能写」状态（多为解压中转目录 `RJ0xxxx_xxxxxxxx_*`、`_dx4vejwv` 之类）。已按目录权限修正（父目录 777 后降权身份即可删除其中 root 属主的文件，无需递归改 22 万个文件的属主）。新入口脚本在下次重建容器时会自动兜住同类问题。
+
+### 工程
+- 新增 4 项单元测试：工作区候选根顺序、`dirname` 泛化对登录/容量查询生效、首选根不可写时回退、全部不可写时错误信息包含可执行处置建议。
+
+### 说明
+- 本次只改容器启动脚本与百度网盘服务的目录选择逻辑，root 运行（`PUID=0`）行为与之前完全一致。
+- 已经在跑的容器不需要手工 chmod：升级镜像后重建容器，入口脚本会在降权前自动修正。
+
+---
+
 ## v2.6.80（2026-12-10）
 
 ### 修复
