@@ -1191,13 +1191,7 @@ class ExtractService:
         if not suffix:
             return None
 
-        cleaned = suffix
-        # 1. 剥掉已知伪装词（删除 / deleted / fake / junk）
-        cleaned = cls._DISGUISE_WORDS_PATTERN.sub('', cleaned)
-        # 2. 剥掉非 ASCII 字符（中文 / 全角 / 假名 / 特殊符号等）
-        cleaned = ''.join(c for c in cleaned if ord(c) < 128)
-        # 3. 收掉重复的点号 + 边界点号
-        cleaned = re.sub(r'\.+', '.', cleaned).strip('.')
+        cleaned = cls._clean_disguised_suffix(suffix)
 
         if cleaned == suffix:
             return None
@@ -1206,6 +1200,49 @@ class ExtractService:
         if not re.search(r'\d', cleaned):
             return None
         return f"{base_name}.{cleaned}"
+
+    @classmethod
+    def _clean_disguised_suffix(cls, suffix: str) -> str:
+        """剥掉后缀里的已知伪装词 + 非 ASCII 垃圾字符，返回裸后缀。
+
+        只做纯文本清理，不做"必须保留数字"之类的业务校验，供
+        ``_clean_disguised_volume_name``（保留分卷编号）和
+        ``_clean_disguised_zip_volume_target``（识别末卷 ``zip``）共用。
+        """
+        # 1. 剥掉已知伪装词（删除 / deleted / fake / junk）
+        cleaned = cls._DISGUISE_WORDS_PATTERN.sub('', suffix)
+        # 2. 剥掉非 ASCII 字符（中文 / 全角 / 假名 / 特殊符号等）
+        cleaned = ''.join(c for c in cleaned if ord(c) < 128)
+        # 3. 收掉重复的点号 + 边界点号
+        return re.sub(r'\.+', '.', cleaned).strip('.')
+
+    @classmethod
+    def _clean_disguised_zip_volume_target(cls, suffix: str) -> Optional[str]:
+        """把伪装后缀收敛成 ZIP 分卷组里的真实卷名（``zip`` / ``zNN``）。
+
+        与 ``_clean_disguised_volume_name`` 的区别：这里**允许**收敛结果没有数字，
+        因为 ZIP 分卷组的末卷就是 ``X.zip``（纯字母，无编号）。
+
+        典型场景（都是"末卷被伪装、整组分卷判不完整"的根因）：
+
+        - ``RJ00000001.z删除ip`` → ``zip``  ← ``删除`` 塞在 ``z`` 与 ``ip`` 之间
+        - ``RJ00000001.zip删除`` → ``zip``  ← 伪装词后缀
+        - ``RJ00000001.zi删除p`` → ``zip``
+        - ``RJ00000001.z删02``   → ``z02``  ← 数字卷被伪装（与既有链路重叠，不冲突）
+        - ``RJ00000001.7z``      → ``None`` ← 已经是干净后缀，不处理
+
+        Returns:
+            目标后缀字符串；无法裁决（本来就是干净名 / 收敛结果不认识）返回 None。
+        """
+        cleaned = cls._clean_disguised_suffix(suffix)
+        if not cleaned or cleaned == suffix:
+            return None
+        if cleaned.lower() == 'zip':
+            return 'zip'
+        match = re.fullmatch(r'[zZ](\d{2})', cleaned)
+        if match:
+            return f"z{match.group(1)}"
+        return None
 
     def _scan_disguised_supplementary_siblings(
         self,
@@ -3468,6 +3505,36 @@ class ExtractService:
         except Exception as exc:
             logger.warning("[残缺后缀修复] 入口修复失败（忽略，继续扫描）: %s", exc)
 
+        # 阶段 0b：伪装分卷后缀修复 pass
+        # 用户实测 RJ01771381：ZIP 分卷组末卷 ``X.zip`` 被塞进中文伪装词变成
+        # ``X.z删除ip``。``_build_zip_volume_set()`` 直接按 ``X.zip`` 做存在性判断，
+        # 名字对不上就整组判「缺末端卷」，7zz 报 ``Missing volume : X.zip``。
+        # 这里先把它改回标准卷名，让 Stage 1 的既有分卷链路自动接管。
+        try:
+            disguised_map: Dict[str, str] = {}
+            for repair_root, repair_dirs, _repair_files in os.walk(directory):
+                repair_dirs[:] = [
+                    item for item in repair_dirs
+                    if item.lower() not in self.NESTED_SKIP_DIRS
+                    and not item.lower().startswith((".git", "__pycache__"))
+                ]
+                disguised_map.update(
+                    await self._repair_disguised_volume_names(repair_root)
+                )
+            if disguised_map:
+                logger.info(
+                    "[伪装卷修复] 共修复 %s 个文件: %s",
+                    len(disguised_map),
+                    directory,
+                )
+                for old_path in disguised_map.keys():
+                    try:
+                        processed_paths.add(os.path.realpath(old_path))
+                    except OSError:
+                        pass
+        except Exception as exc:
+            logger.warning("[伪装卷修复] 入口修复失败（忽略，继续扫描）: %s", exc)
+
         # 阶段 1：扫描整个目录树，收集本层所有需要解压的嵌套压缩包。
         # 此阶段只做 IO 元数据扫描和魔数探测，不动 7z 子进程，逐项加入 ``pending``。
         # 字幕小包、分卷非首卷、已处理文件等仍按原规则就地跳过。
@@ -5410,6 +5477,113 @@ class ExtractService:
                 )
         except Exception as exc:
             logger.warning("[嵌套 SFX 分卷修复] 扫描失败（忽略，继续扫描）: %s", exc)
+        return rename_map
+
+    async def _repair_disguised_volume_names(self, directory: str) -> Dict[str, str]:
+        """把「末卷被伪装」的 ZIP 分卷组改名回标准卷名，交给既有分卷链路接管。
+
+        根因（用户实测 RJ01771381）：ZIP 分卷组的**末卷**是 ``X.zip``，用户样本里
+        却被塞进中文伪装词变成 ``X.z删除ip``。``_build_zip_volume_set()`` 的第一步就是
+        ``os.path.join(directory, f"{base_name}.zip")`` 存在性判断，末卷名字对不上时：
+
+        1. ``.zip`` 缺失 → 走 ``_build_zip_missing_main_volume_set``，整组被判「缺末端卷」；
+        2. 嵌套扫描里 ``X.z删除ip`` 后缀既不是 ``.zip`` 也不匹配 ``\\.z\\d{2}$``，
+           魔数探测对分卷尾卷通常也认不出 → 整个文件被当成普通 payload 留在目录里。
+
+        结果就是 7zz 报 ``Missing volume : X.zip``，任务卡在「请手动重命名分卷」。
+
+        与既有链路的分工（刻意不重叠，避免破坏既有测试约束）：
+
+        - 数字卷伪装（``X.z删02``）已由 ``_scan_disguised_supplementary_siblings`` 处理，
+          这里只在**同组含 ``zip`` 目标**时才动手；
+        - ``_clean_disguised_volume_name`` 要求收敛后仍含数字（``foo.zip删除`` 明确返回
+          None），故末卷场景必须走这里新增的 ``_clean_disguised_zip_volume_target``。
+
+        Returns: `{old_path: new_path}` 改名映射；空 dict 表示无修复。
+        """
+        rename_map: Dict[str, str] = {}
+        try:
+            entries = [
+                entry for entry in os.listdir(directory)
+                if os.path.isfile(os.path.join(directory, entry))
+            ]
+        except OSError as exc:
+            logger.warning("[伪装卷修复] 列出目录失败: %s, %s", directory, exc)
+            return rename_map
+
+        # 1. 按 base 分组收集「伪装后缀 → 目标后缀」，只留能裁决成 zip / zNN 的
+        targets_by_base: Dict[str, Dict[str, str]] = {}
+        for filename in entries:
+            if '.' not in filename:
+                continue
+            base_name, suffix = filename.split('.', 1)
+            # base 太短时 ``X.zip`` 这类通用名容易误伤同目录无关文件，直接放过
+            if len(base_name) < 3:
+                continue
+            if not self._is_disguised_volume_suffix(suffix):
+                continue
+            target_suffix = self._clean_disguised_zip_volume_target(suffix)
+            if not target_suffix:
+                continue
+            targets_by_base.setdefault(base_name, {})[target_suffix] = filename
+
+        # 2. 只处理「末卷被伪装」的组：组内必须出现 zip 目标
+        for base_name, targets in targets_by_base.items():
+            if 'zip' not in targets:
+                logger.debug(
+                    "[伪装卷修复] 组内无伪装末卷，交给既有数字卷链路: %s", base_name
+                )
+                continue
+
+            base_prefix = re.escape(base_name)
+            clean_main_volume = os.path.join(directory, f"{base_name}.zip")
+            if os.path.exists(clean_main_volume):
+                # 末卷本来就干净，说明这些伪装文件不是这个分卷组的末卷，
+                # 改名反而会把无关文件塞进组里，整组跳过。
+                logger.debug(
+                    "[伪装卷修复] 已存在标准末卷，跳过整组: %s.zip", base_name
+                )
+                continue
+
+            # 组内要有数字卷（干净的 ``X.z01`` 或本次一并改名的伪装数字卷），
+            # 否则单独把某个伪装文件改成 ``X.zip`` 会让普通文件被当压缩包。
+            has_numbered_volume = any(
+                re.fullmatch(rf'{base_prefix}\.z\d{{2}}', entry, re.IGNORECASE)
+                for entry in entries
+            ) or any(target != 'zip' for target in targets)
+            if not has_numbered_volume:
+                logger.debug("[伪装卷修复] 组内无数字卷，跳过: %s", base_name)
+                continue
+
+            for target_suffix, filename in sorted(targets.items()):
+                old_path = os.path.join(directory, filename)
+                new_name = f"{base_name}.{target_suffix}"
+                new_path = os.path.join(directory, new_name)
+                if os.path.exists(new_path):
+                    logger.warning(
+                        "[伪装卷修复] 目标已存在，跳过: %s → %s", filename, new_name
+                    )
+                    continue
+                try:
+                    size = await asyncio.to_thread(os.path.getsize, old_path)
+                except OSError as exc:
+                    logger.warning("[伪装卷修复] 读取文件大小失败: %s, %s", filename, exc)
+                    continue
+                if size < 1024:
+                    # 分卷卷体至少几 KB；过小的文件更可能是无关占位文件，
+                    # 改名进组里会让 7zz 直接报卷损坏。
+                    logger.debug(
+                        "[伪装卷修复] 文件过小，跳过: %s (%s B)", filename, size
+                    )
+                    continue
+                try:
+                    await asyncio.to_thread(os.rename, old_path, new_path)
+                except OSError as exc:
+                    logger.warning("[伪装卷修复] 改名失败: %s, %s", filename, exc)
+                    continue
+                rename_map[old_path] = new_path
+                logger.info("[伪装卷修复] %s → %s (%s B)", filename, new_name, size)
+
         return rename_map
 
     async def _remap_nested_sfx_rar_part_first_volumes(self, directory: str) -> Dict[str, str]:

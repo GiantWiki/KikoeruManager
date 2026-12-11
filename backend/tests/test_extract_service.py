@@ -10,6 +10,7 @@ import tempfile
 import time
 import zipfile
 import struct
+from pathlib import Path
 import binascii
 from contextlib import asynccontextmanager
 from unittest.mock import Mock, AsyncMock, patch
@@ -5033,6 +5034,219 @@ Encrypted = +
         assert extract_service._scan_disguised_supplementary_siblings(volume_set) == []
 
     # ------------------------------------------------------------------
+    # _clean_disguised_zip_volume_target / _repair_disguised_volume_names
+    # ZIP 分卷「末卷被伪装」（RJ01771381：X.z删除ip）
+    # ------------------------------------------------------------------
+    def test_clean_disguised_zip_volume_target_recognizes_disguised_zip(self, extract_service):
+        """末卷 ``.zip`` 被塞进伪装词 → 必须收敛成 ``zip``（无数字也允许）。"""
+        # 用户实测场景：``删`` 插在 ``z`` 和 ``ip`` 之间
+        assert extract_service._clean_disguised_zip_volume_target('z删除ip') == 'zip'
+        assert extract_service._clean_disguised_zip_volume_target('z删ip') == 'zip'
+        # 伪装词作为纯后缀 / 插在中间
+        assert extract_service._clean_disguised_zip_volume_target('zip删除') == 'zip'
+        assert extract_service._clean_disguised_zip_volume_target('zi删除p') == 'zip'
+        assert extract_service._clean_disguised_zip_volume_target('zdeletedip') == 'zip'
+        # 数字卷同样识别（与既有数字卷链路重叠，不冲突）
+        assert extract_service._clean_disguised_zip_volume_target('z删01') == 'z01'
+        assert extract_service._clean_disguised_zip_volume_target('删除z02') == 'z02'
+
+    def test_clean_disguised_zip_volume_target_rejects_clean_suffix(self, extract_service):
+        """已是干净后缀 → 返回 None，不做无意义重命名。"""
+        assert extract_service._clean_disguised_zip_volume_target('zip') is None
+        assert extract_service._clean_disguised_zip_volume_target('z01') is None
+        assert extract_service._clean_disguised_zip_volume_target('7z') is None
+        assert extract_service._clean_disguised_zip_volume_target('part1.rar') is None
+        assert extract_service._clean_disguised_zip_volume_target('') is None
+
+    def test_clean_disguised_zip_volume_target_rejects_unknown_result(self, extract_service):
+        """收敛结果不是 zip / zNN → 返回 None（不猜）。"""
+        # 剥完变成 ``rar`` / ``ip`` 这类不认识的名字，不能塞进 ZIP 分卷组
+        assert extract_service._clean_disguised_zip_volume_target('rar删除') is None
+        assert extract_service._clean_disguised_zip_volume_target('z删除') is None
+        assert extract_service._clean_disguised_zip_volume_target('删7z') is None
+
+    @pytest.mark.asyncio
+    async def test_repair_disguised_volume_names_renames_disguised_last_volume(
+        self, extract_service, temp_dir
+    ):
+        """用户实测 RJ01771381：末卷 ``.z删除ip`` 改回 ``.zip``，分卷组重新成组。
+
+        修复前 ``_build_zip_volume_set`` 按 ``X.zip`` 做存在性判断必然失败，
+        整组被判「缺末端卷」；修复后必须能识别出 3 卷 ZIP 分卷组。
+        """
+        z01 = os.path.join(temp_dir, 'RJ01771381.z删01')
+        z02 = os.path.join(temp_dir, 'RJ01771381.z删02')
+        last = os.path.join(temp_dir, 'RJ01771381.z删除ip')
+        self._write_fake_volume(z01, b'PK\x03\x04', total_size=8 * 1024)
+        self._write_fake_volume(z02, b'', total_size=8 * 1024)
+        self._write_fake_volume(last, b'', total_size=8 * 1024)
+
+        rename_map = await extract_service._repair_disguised_volume_names(temp_dir)
+
+        # 三个伪装卷都要改回标准名
+        assert len(rename_map) == 3
+        expected = {
+            'RJ01771381.z删01': 'RJ01771381.z01',
+            'RJ01771381.z删02': 'RJ01771381.z02',
+            'RJ01771381.z删除ip': 'RJ01771381.zip',
+        }
+        actual = {
+            os.path.basename(old): os.path.basename(new)
+            for old, new in rename_map.items()
+        }
+        assert actual == expected
+
+        # 磁盘上必须是新名，旧名已消失
+        for new_name in expected.values():
+            assert os.path.exists(os.path.join(temp_dir, new_name)), new_name
+        for old_name in expected.keys():
+            assert not os.path.exists(os.path.join(temp_dir, old_name)), old_name
+
+        # 关键验证：既有分卷链路现在必须能成组，entry_path 指向 ZIP 末卷
+        volume_set = extract_service._build_zip_volume_set(temp_dir, 'RJ01771381')
+        assert volume_set is not None
+        assert volume_set.type == 'zip_volume_main'
+        assert [os.path.basename(p) for p in volume_set.volumes] == [
+            'RJ01771381.z01',
+            'RJ01771381.z02',
+            'RJ01771381.zip',
+        ]
+        assert os.path.basename(volume_set.entry_path) == 'RJ01771381.zip'
+
+    @pytest.mark.asyncio
+    async def test_repair_disguised_volume_names_skips_without_numbered_volume(
+        self, extract_service, temp_dir
+    ):
+        """只有伪装末卷、没有任何数字卷 → 不是分卷组，不能改。"""
+        lone = os.path.join(temp_dir, 'RJ00000001.z删除ip')
+        self._write_fake_volume(lone, b'PK\x03\x04', total_size=8 * 1024)
+
+        rename_map = await extract_service._repair_disguised_volume_names(temp_dir)
+
+        assert rename_map == {}
+        assert os.path.exists(lone)
+
+    @pytest.mark.asyncio
+    async def test_repair_disguised_volume_names_skips_when_clean_zip_exists(
+        self, extract_service, temp_dir
+    ):
+        """标准 ``X.zip`` 已存在 → 这些伪装文件不属于该组，整组跳过，避免误吞。"""
+        clean_zip = os.path.join(temp_dir, 'RJ00000002.zip')
+        z01 = os.path.join(temp_dir, 'RJ00000002.z01')
+        disguised = os.path.join(temp_dir, 'RJ00000002.z删除ip')
+        for p in (clean_zip, z01, disguised):
+            self._write_fake_volume(p, b'PK\x03\x04', total_size=8 * 1024)
+
+        rename_map = await extract_service._repair_disguised_volume_names(temp_dir)
+
+        assert rename_map == {}
+        # 伪装文件原样保留（由既有 disguised 兜底链路报给用户，不在这里改名）
+        assert os.path.exists(disguised)
+
+    @pytest.mark.asyncio
+    async def test_repair_disguised_volume_names_skips_small_files(
+        self, extract_service, temp_dir
+    ):
+        """伪装末卷 < 1KB → 更像无关占位文件，改名进组会让 7zz 报卷损坏。"""
+        z01 = os.path.join(temp_dir, 'RJ00000003.z01')
+        tiny_last = os.path.join(temp_dir, 'RJ00000003.z删除ip')
+        self._write_fake_volume(z01, b'PK\x03\x04', total_size=8 * 1024)
+        self._write_fake_volume(tiny_last, b'', total_size=200)
+
+        rename_map = await extract_service._repair_disguised_volume_names(temp_dir)
+
+        assert rename_map == {}
+        assert os.path.exists(tiny_last)
+        assert not os.path.exists(os.path.join(temp_dir, 'RJ00000003.zip'))
+
+    @pytest.mark.asyncio
+    async def test_repair_disguised_volume_names_skips_clean_group(
+        self, extract_service, temp_dir
+    ):
+        """全标准命名的组 → 不动（不能被这条新链路重复处理）。"""
+        for name in ('RJ00000004.z01', 'RJ00000004.z02', 'RJ00000004.zip'):
+            self._write_fake_volume(
+                os.path.join(temp_dir, name), b'PK\x03\x04', total_size=8 * 1024
+            )
+
+        assert await extract_service._repair_disguised_volume_names(temp_dir) == {}
+
+    @pytest.mark.asyncio
+    async def test_extract_nested_archives_repairs_disguised_zip_last_volume(
+        self, extract_service, temp_dir
+    ):
+        """用户实测 RJ01771381 端到端：末卷被伪装时，必须调度改名后的末卷。
+
+        样本实况（``7zz l`` 实测顶层 zip 只有这两个文件）：
+
+        - ``RJ01771381.z删除01`` 838860800 B
+        - ``RJ01771381.z删除ip`` 184821838 B   ← 这是伪装后的 ``.zip`` 末卷
+
+        剥掉 ``删除`` 后分别是 ``.z01`` / ``.zip``。实测基线（``git stash`` 掉生产
+        改动后单跑本测试）：调度到的是 **``RJ01771381.z删除01``**，即把首卷当成单体
+        压缩包交给 7zz；真正的末卷 ``.z删除ip`` 后缀既不是 ``.zip`` 也不匹配
+        ``\\.z\\d{2}``，头 8 字节也无魔数，落在目录里没人认领 —— 7zz 于是报
+        ``Data Error : RJ01771381.z删除ip``。
+
+        修复后 Rename-Pass 把两个卷改回 ``.z01`` / ``.zip``，Stage 1 跳过数字卷、
+        只调度末卷 ``RJ01771381.zip``。
+        """
+        output_path = os.path.join(temp_dir, "extract_out")
+        os.makedirs(output_path)
+
+        # 首卷带真实 ZIP 本地文件头 —— Info-ZIP 跨卷的第一卷就是这么开头的，
+        # 所以基线里它会被魔数识别成 zip 并被当作单体包调度（这正是 bug）。
+        self._write_fake_volume(
+            os.path.join(output_path, "RJ01771381.z删除01"),
+            b"PK\x03\x04",
+            total_size=8 * 1024,
+        )
+        # 末卷是切片尾巴，头 8 字节没有魔数。
+        self._write_fake_volume(
+            os.path.join(output_path, "RJ01771381.z删除ip"), b"", total_size=8 * 1024
+        )
+
+        task = Task(
+            task_type=TaskType.EXTRACT,
+            source_path=os.path.join(temp_dir, "outer.7z"),
+        )
+
+        # 在调度那一刻抓一次目录快照：解压成功后源卷会被删除，
+        # 事后再看磁盘已经看不到改名结果了，所以「是不是文件」必须在当时判定。
+        files_at_dispatch: list = []
+
+        async def _record_and_succeed(path, *args, **kwargs):
+            files_at_dispatch.extend(
+                sorted(
+                    name for name in os.listdir(output_path)
+                    if os.path.isfile(os.path.join(output_path, name))
+                )
+            )
+            return (True, None)
+
+        with patch.object(
+            ExtractService,
+            "_classify_nested_small_archive",
+            new=AsyncMock(return_value="non_subtitle"),
+        ), patch.object(
+            ExtractService,
+            "_try_extract_nested_direct",
+            new=AsyncMock(side_effect=_record_and_succeed),
+        ) as extract_mock:
+            result = await extract_service._extract_nested_archives(
+                output_path,
+                task,
+                max_depth=1,
+            )
+
+        assert result == 1
+        assert extract_mock.await_count == 1
+        # 关键断言：调度对象必须是改名后的末卷，不是伪装的首卷
+        assert os.path.basename(extract_mock.await_args.args[0]) == "RJ01771381.zip"
+        # 调度时刻磁盘上已是标准卷名，伪装名已消失
+        assert files_at_dispatch == ["RJ01771381.z01", "RJ01771381.zip"]
+
+    # ------------------------------------------------------------------
     # _maybe_raise_disguised_supplementary：命中即抛 DisguisedVolumeSetError
     # ------------------------------------------------------------------
     def test_maybe_raise_disguised_supplementary_user_zip_scenario(self, extract_service, temp_dir):
@@ -5686,13 +5900,13 @@ Encrypted = +
 
         first_volume = os.path.join(output_path, "RJ353111.part1.exe")
         with open(first_volume, "wb") as fp:
-            fp.write(b"MZ" + (b"\\0" * 64) + b"Rar!\\x1a\\x07\\x01\\x00")
+            fp.write(b"MZ" + (b"\x00" * 64) + b"Rar!\x1a\x07\x01\x00")
         for index in (2, 3, 4):
             with open(
                 os.path.join(output_path, f"RJ353111.part{index}.ra删除r"),
                 "wb",
             ) as fp:
-                fp.write(b"Rar!\\x1a\\x07\\x01\\x00payload")
+                fp.write(b"Rar!\x1a\x07\x01\x00" + b"payload")
 
         task = Task(
             task_type=TaskType.EXTRACT,
