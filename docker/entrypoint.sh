@@ -70,16 +70,49 @@ prepare_runtime_identity() {
 }
 
 repair_download_control_dirs() {
-  # 下载器控制目录的属主修正：只改已知的两个目录，不递归整个业务卷。
+  # 下载器 / 解析器控制目录的属主修正：只改已知目录，不递归整个业务卷。
   #
-  # 为什么需要：v2.6.78 引入 PUID/PGID 降权后，旧版本以 root 建出的
-  # ``/input/.aria2-rpc`` / ``/input/.baidu-netdisk-staging`` 变成「能进去、不能写」，
-  # 写会话文件或建暂存目录直接撞 ``[Errno 13] Permission denied``。
-  # 代码侧已把 aria2 会话文件迁到 DATA_PATH；百度网盘暂存必须留在同卷（要和最终
-  # 目录做原子改名，跨卷会退化成整文件复制），所以这里补一次属主。
+  # 为什么需要：v2.6.78 引入 PUID/PGID 降权后，旧版本以 root 建出的控制目录
+  # 变成「能进去、不能写」，写会话文件 / 建暂存目录直接撞 ``[Errno 13]
+  # Permission denied``。
+  #
+  # v2.6.81 修正：这里原先只修 ``.aria2-rpc`` / ``.baidu-netdisk-staging``
+  # 两个目录，结果同一个缺陷按「发现一个补一个」的方式反复复发——百度网盘的
+  # ``baidu_netdisk_pcsgo`` / ``baidu_netdisk_login`` / ``baidu_netdisk_quota``、
+  # 字幕与社团链路的 ``asmr_enhanced`` / ``linked_subtitle_import`` /
+  # ``filter-recovery`` 全都没被覆盖。现在按「代码里所有可能落在业务卷上的控制
+  # 目录」一次性列全，避免再靠线上事故逐个补。
   if [[ "$APP_UID" == "0" && "$APP_GID" == "0" ]]; then
     return
   fi
+
+  # temp_path 下代码自建的控制目录（见 backend/app/core 各服务的 *_root 定义）。
+  local -a temp_control_dirs=(
+    baidu_netdisk_pcsgo
+    baidu_netdisk_login
+    baidu_netdisk_quota
+    baidu_netdisk_downloads
+    asmr_enhanced
+    linked_subtitle_import
+    filter-recovery
+    http_downloads
+    rj_subtitle_import
+    rj_subtitle_fetch
+    library_folder_completion
+  )
+
+  local temp_root
+  temp_root=$(resolve_temp_root)
+  local name control_dir
+  for name in "${temp_control_dirs[@]}"; do
+    control_dir="$temp_root/$name"
+    if [[ -d "$control_dir" ]]; then
+      # 只改自身不动内容：控制目录内部还会按任务再建子目录，递归一次能一并
+      # 收拾历史残留，但这些目录通常条目极少（空壳或个位数），代价可控。
+      chown -R "$APP_UID:$APP_GID" "$control_dir" 2>/dev/null || true
+      chmod -R u+rwX "$control_dir" 2>/dev/null || true
+    fi
+  done
 
   local -a download_roots=()
   local candidate
@@ -87,14 +120,60 @@ repair_download_control_dirs() {
     [[ -n "$candidate" ]] && download_roots+=("$candidate")
   done < <(resolve_download_roots)
 
-  local root control_dir
+  local root
   for root in "${download_roots[@]}"; do
-    for control_dir in "$root/.aria2-rpc" "$root/.baidu-netdisk-staging"; do
+    for control_dir in \
+      "$root/.aria2-rpc" \
+      "$root/.baidu-netdisk-staging" \
+      "$root/.kikoerumanager_archive_staging"; do
       if [[ -d "$control_dir" ]]; then
         chown -R "$APP_UID:$APP_GID" "$control_dir" 2>/dev/null || true
+        chmod -R u+rwX "$control_dir" 2>/dev/null || true
       fi
     done
   done
+}
+
+resolve_temp_root() {
+  # temp_path 可能被用户在配置里改过，不能只认 /temp。
+  #
+  # 取值策略与 resolve_download_roots 一致：优先读配置里的
+  # ``storage.temp_path``，只接受绝对路径（相对路径会相对应用工作目录解析，
+  # shell 这边无法等价复现，硬猜会 chmod 到错的目录）。解析失败不致命，
+  # 退化成镜像默认的 /temp。
+  local config_file="${CONFIG_PATH:-/app/config/config.yaml}"
+  local resolved=""
+  if [[ -f "$config_file" ]] && command -v python >/dev/null 2>&1; then
+    resolved=$(python - "$config_file" <<'PY' 2>/dev/null || true
+import sys
+
+try:
+    import yaml
+except Exception:
+    raise SystemExit(0)
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+except Exception:
+    raise SystemExit(0)
+
+if not isinstance(data, dict):
+    raise SystemExit(0)
+
+storage = data.get("storage") or {}
+if isinstance(storage, dict):
+    value = storage.get("temp_path")
+    if isinstance(value, str) and value.strip().startswith("/"):
+        print(value.strip())
+PY
+)
+  fi
+  if [[ -n "$resolved" ]]; then
+    echo "$resolved"
+  else
+    echo "/temp"
+  fi
 }
 
 resolve_download_roots() {
