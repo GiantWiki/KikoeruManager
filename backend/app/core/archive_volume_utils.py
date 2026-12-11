@@ -1,9 +1,104 @@
-"""压缩包分卷组识别与大小统计工具。"""
+"""压缩包分卷组识别与大小统计工具。
+
+这里同时收纳「伪装分卷命名」的文本清洗规则：`extract_service` 的改名链路和
+`file_processor` 的任务创建链路都要用同一套判定，放在中立叶子模块里可以避免
+`file_processor` ↔ `extract_service` 的循环依赖，也保证规则只有一份。
+"""
 
 import os
 import re
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+# 统一的伪装词集合：必须用 ``re.IGNORECASE``。这里只放高置信度的中文 + 英文
+# 伪装词，绝不能加 ``del`` / ``rm`` 之类短前缀，避免误剥合法的英文文件名片段
+# （如 ``delta`` / ``rmvb``）。需要兜底新关键词时，先在用户实际样本上验证。
+DISGUISE_WORDS_PATTERN = re.compile(r'(?:删除|deleted|fake|junk)', re.IGNORECASE)
+
+
+def is_disguised_volume_suffix(suffix: str) -> bool:
+    """判定 ``base_name.`` 后面的 suffix 是否带"伪装"特征。
+
+    判定规则（任一命中即视为伪装）：
+
+    1. 含**任何**非 ASCII 字符（中文 / 全角 / 假名 / 特殊符号），用户最常用的就是
+       塞中文 ``删`` / ``删除`` 把后缀拖出标准正则。
+    2. 含已知 ASCII 伪装词（``deleted`` / ``fake`` / ``junk``），覆盖用英文片段
+       做伪装的场景，如 ``foo.fakez01`` / ``foo.zjunk02``。
+
+    ASCII 短前缀（``del`` / ``rm`` 等）有误伤合法名风险，故不纳入。
+    """
+    if not suffix:
+        return False
+    if any(ord(c) > 127 for c in suffix):
+        return True
+    if DISGUISE_WORDS_PATTERN.search(suffix):
+        return True
+    return False
+
+
+def clean_disguised_suffix(suffix: str) -> str:
+    """剥掉后缀里的已知伪装词 + 非 ASCII 垃圾字符，返回裸后缀。
+
+    只做纯文本清理，不做"必须保留数字"之类的业务校验。
+    """
+    # 1. 剥掉已知伪装词（删除 / deleted / fake / junk）
+    cleaned = DISGUISE_WORDS_PATTERN.sub('', suffix)
+    # 2. 剥掉非 ASCII 字符（中文 / 全角 / 假名 / 特殊符号等）
+    cleaned = ''.join(c for c in cleaned if ord(c) < 128)
+    # 3. 收掉重复的点号 + 边界点号
+    return re.sub(r'\.+', '.', cleaned).strip('.')
+
+
+def clean_disguised_zip_volume_target(suffix: str) -> Optional[str]:
+    """把伪装后缀收敛成 ZIP 分卷组里的真实卷名（``zip`` / ``zNN``）。
+
+    与 ``extract_service._clean_disguised_volume_name`` 的区别：这里**允许**
+    收敛结果没有数字，因为 ZIP 分卷组的末卷就是 ``X.zip``（纯字母，无编号）。
+
+    典型场景（都是"末卷被伪装、整组分卷判不完整"的根因）：
+
+    - ``RJ00000001.z删除ip`` → ``zip``  ← ``删除`` 塞在 ``z`` 与 ``ip`` 之间
+    - ``RJ00000001.zip删除`` → ``zip``  ← 伪装词后缀
+    - ``RJ00000001.z删02``   → ``z02``  ← 数字卷被伪装
+
+    Returns:
+        目标后缀字符串；无法裁决（本来就是干净名 / 收敛结果不认识）返回 None。
+    """
+    cleaned = clean_disguised_suffix(suffix)
+    if not cleaned or cleaned == suffix:
+        return None
+    if cleaned.lower() == 'zip':
+        return 'zip'
+    match = re.fullmatch(r'[zZ](\d{2})', cleaned)
+    if match:
+        return f"z{match.group(1)}"
+    return None
+
+
+def disguised_zip_volume_role(filename: str) -> Optional[Tuple[str, str]]:
+    """识别「伪装命名的 ZIP 分卷成员」，返回 ``(base_name, 干净卷名)``。
+
+    只处理 ZIP 分卷组的两类成员：数字卷（``z01``/``z02``）和末卷（``zip``）。
+    其它形态（7z / RAR 伪装、普通文件名）一律返回 None，交给既有链路。
+
+    注意：``base_name`` 取第一个点号之前的部分，与
+    ``extract_service._repair_disguised_volume_names`` 的 base 口径保持一致，
+    两处必须看到同一个 base 才能对上同一组。
+    """
+    if '.' not in filename:
+        return None
+    base_name, suffix = filename.split('.', 1)
+    if len(base_name) < 3:
+        # 与 extract_service 的守卫一致：base 太短时 ``X.zip`` 这类通用名
+        # 容易误伤同目录无关文件。
+        return None
+    if not is_disguised_volume_suffix(suffix):
+        return None
+    target = clean_disguised_zip_volume_target(suffix)
+    if not target:
+        return None
+    return base_name, target
 
 
 @dataclass(frozen=True)

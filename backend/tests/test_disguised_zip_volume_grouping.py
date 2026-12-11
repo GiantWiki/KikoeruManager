@@ -334,3 +334,97 @@ def test_archive_unreadable_reason_has_actionable_message():
 
     assert "无法打开" in message
     assert "X.zip.001" in message
+
+
+# ---------------------------------------------------------------------------
+# 伪装命名的数字卷 / 末卷：整组只建一个任务
+#
+# 回归场景（v2.6.83 用户实测 RJ01571106）：输入目录里是
+# ``X.z删01`` + ``X.z删02`` + ``X.z删除ip``。这三个名字都过不了
+# ``\.z\d{2}$`` 严格正则，于是各自掉进魔数探测 —— ZIP 每段的条目都以
+# ``PK\x03\x04`` 开头，``has_embedded_zip_archive`` 把**中间卷也**判成带前缀
+# 伪装的 ZIP，三个成员各建一个任务。第一个任务在 ``extract()`` 里把整组改名
+# 成标准卷名，后面两个任务的 ``source_path`` 当场失效，只能等文件稳定到超时，
+# 用户看到的就是「下载任务卡住」。
+# ---------------------------------------------------------------------------
+
+
+def test_disguised_full_group_builds_single_task_on_first_volume(tmp_path):
+    for name in ("RJa.z删01", "RJa.z删02", "RJa.z删除ip"):
+        _write(tmp_path / name)
+
+    processor = FileProcessor()
+
+    assert processor.is_archive(str(tmp_path / "RJa.z删01")) is True
+    assert processor.is_archive(str(tmp_path / "RJa.z删02")) is False
+    assert processor.is_archive(str(tmp_path / "RJa.z删除ip")) is False
+
+
+def test_disguised_mixed_group_standard_plus_disguised(tmp_path):
+    """「标准名首卷 + 伪装名尾卷」混装也要认成同一组，不能建两个任务。"""
+    for name in ("RJb.z01", "RJb.z删02", "RJb.z删除ip"):
+        _write(tmp_path / name)
+
+    processor = FileProcessor()
+
+    assert processor.is_archive(str(tmp_path / "RJb.z01")) is True
+    assert processor.is_archive(str(tmp_path / "RJb.z删02")) is False
+    assert processor.is_archive(str(tmp_path / "RJb.z删除ip")) is False
+
+
+def test_disguised_group_yields_to_clean_main_volume(tmp_path):
+    """已有标准主卷 ``X.zip`` 时，伪装卷一律不建任务。"""
+    for name in ("RJc.zip", "RJc.z删01", "RJc.z删02"):
+        _write(tmp_path / name)
+
+    processor = FileProcessor()
+
+    assert processor.is_archive(str(tmp_path / "RJc.zip")) is True
+    assert processor.is_archive(str(tmp_path / "RJc.z删01")) is False
+    assert processor.is_archive(str(tmp_path / "RJc.z删02")) is False
+
+
+def test_isolated_disguised_volume_still_builds_task(tmp_path):
+    """单独的伪装包（同目录无任何兄弟卷）必须照常建任务，不能被吞掉。"""
+    _write(tmp_path / "RJd.z删77")
+
+    assert FileProcessor().is_archive(str(tmp_path / "RJd.z删77")) is True
+
+
+def test_plain_and_standard_z_groups_unaffected(tmp_path):
+    """回归护栏：普通单体 zip 与既有标准分卷组行为不变。"""
+    _write(tmp_path / "solo.zip")
+    _write(tmp_path / "grp.zip")
+    _write(tmp_path / "grp.z01")
+    _write(tmp_path / "grp.z02")
+    _write(tmp_path / "ngrp.z01")
+    _write(tmp_path / "ngrp.z02")
+
+    processor = FileProcessor()
+
+    assert processor.is_archive(str(tmp_path / "solo.zip")) is True
+    assert processor.is_archive(str(tmp_path / "grp.zip")) is True
+    assert processor.is_archive(str(tmp_path / "grp.z01")) is False
+    assert processor.is_archive(str(tmp_path / "grp.z02")) is False
+    # 没有干净主卷的标准组：由 .z01 建任务
+    assert processor.is_archive(str(tmp_path / "ngrp.z01")) is True
+    assert processor.is_archive(str(tmp_path / "ngrp.z02")) is False
+
+
+def test_disguised_volume_rules_are_shared_by_extract_service():
+    """伪装卷判定只有一份实现，file_processor 与 extract_service 必须同源。"""
+    from app.core import archive_volume_utils
+
+    service = ExtractService()
+
+    assert service._is_disguised_volume_suffix("z删01") is True
+    assert service._is_disguised_volume_suffix("z01") is False
+    assert (
+        service._clean_disguised_zip_volume_target("z删除ip")
+        == archive_volume_utils.clean_disguised_zip_volume_target("z删除ip")
+        == "zip"
+    )
+    assert service._clean_disguised_suffix("3x3删除") == archive_volume_utils.clean_disguised_suffix("3x3删除")
+    # 短前缀 ``del`` / ``rm`` 不能当伪装词，否则会误伤 delta / rmvb
+    assert archive_volume_utils.is_disguised_volume_suffix("delta01") is False
+    assert archive_volume_utils.is_disguised_volume_suffix("rmvb") is False

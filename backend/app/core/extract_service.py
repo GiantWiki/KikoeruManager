@@ -41,7 +41,13 @@ from datetime import datetime
 
 from ..config.settings import get_config
 from ..core.archive_detection import detect_embedded_7z_offset, detect_embedded_zip_offset
-from ..core.archive_volume_utils import get_archive_total_size
+from ..core.archive_volume_utils import (
+    DISGUISE_WORDS_PATTERN,
+    clean_disguised_suffix,
+    clean_disguised_zip_volume_target,
+    get_archive_total_size,
+    is_disguised_volume_suffix,
+)
 from ..core.polyglot_detector import find_embedded_archive
 from ..core.task_engine import Task
 from ..core.password_utils import (
@@ -1143,7 +1149,10 @@ class ExtractService:
     # 统一的伪装词集合：必须用 ``re.IGNORECASE``。这里只放高置信度的中文 + 英文
     # 伪装词，绝不能加 ``del`` / ``rm`` 之类短前缀，避免误剥合法的英文文件名片段
     # （如 ``delta`` / ``rmvb``）。需要兜底新关键词时，先在用户实际样本上验证。
-    _DISGUISE_WORDS_PATTERN = re.compile(r'(?:删除|deleted|fake|junk)', re.IGNORECASE)
+    #
+    # 规则本体已下沉到 ``archive_volume_utils``：``file_processor`` 建任务时也要用
+    # 同一套判定（否则伪装分卷会各自建任务），而它不能 import 本模块（循环依赖）。
+    _DISGUISE_WORDS_PATTERN = DISGUISE_WORDS_PATTERN
 
     @classmethod
     def _is_disguised_volume_suffix(cls, suffix: str) -> bool:
@@ -1157,15 +1166,9 @@ class ExtractService:
            英文片段做伪装的场景，如 ``foo.fakez01`` / ``foo.zjunk02``。
 
         ASCII 短前缀（``del`` / ``rm`` 等）有误伤合法名风险，故不纳入。需要支持
-        新伪装关键词时，请扩展 ``_DISGUISE_WORDS_PATTERN`` 而不是放进这里硬编码。
+        新伪装关键词时，请扩展 ``DISGUISE_WORDS_PATTERN`` 而不是放进这里硬编码。
         """
-        if not suffix:
-            return False
-        if any(ord(c) > 127 for c in suffix):
-            return True
-        if cls._DISGUISE_WORDS_PATTERN.search(suffix):
-            return True
-        return False
+        return is_disguised_volume_suffix(suffix)
 
     @classmethod
     def _clean_disguised_volume_name(cls, name: str, base_name: str) -> Optional[str]:
@@ -1209,12 +1212,7 @@ class ExtractService:
         ``_clean_disguised_volume_name``（保留分卷编号）和
         ``_clean_disguised_zip_volume_target``（识别末卷 ``zip``）共用。
         """
-        # 1. 剥掉已知伪装词（删除 / deleted / fake / junk）
-        cleaned = cls._DISGUISE_WORDS_PATTERN.sub('', suffix)
-        # 2. 剥掉非 ASCII 字符（中文 / 全角 / 假名 / 特殊符号等）
-        cleaned = ''.join(c for c in cleaned if ord(c) < 128)
-        # 3. 收掉重复的点号 + 边界点号
-        return re.sub(r'\.+', '.', cleaned).strip('.')
+        return clean_disguised_suffix(suffix)
 
     @classmethod
     def _clean_disguised_zip_volume_target(cls, suffix: str) -> Optional[str]:
@@ -1234,15 +1232,7 @@ class ExtractService:
         Returns:
             目标后缀字符串；无法裁决（本来就是干净名 / 收敛结果不认识）返回 None。
         """
-        cleaned = cls._clean_disguised_suffix(suffix)
-        if not cleaned or cleaned == suffix:
-            return None
-        if cleaned.lower() == 'zip':
-            return 'zip'
-        match = re.fullmatch(r'[zZ](\d{2})', cleaned)
-        if match:
-            return f"z{match.group(1)}"
-        return None
+        return clean_disguised_zip_volume_target(suffix)
 
     def _scan_disguised_supplementary_siblings(
         self,
@@ -4816,6 +4806,10 @@ class ExtractService:
         logger.warning("嵌套压缩包解压失败，已尝试所有 %d 个密码: %s", len(password_list), archive_path)
         return False, None
 
+    # 「文件从未出现」的存在性宽限窗口下限（秒）。见 ``_wait_file_stable``。
+    # 抽成类属性是为了让测试把它压到毫秒级，不必真等 10 秒。
+    _FILE_MISSING_GRACE_SECONDS = 10.0
+
     async def _wait_file_stable(self, file_path: str, task: Optional[Task] = None, max_wait: int = 1800):
         """等待文件大小稳定（文件复制完成检测）
 
@@ -4844,6 +4838,24 @@ class ExtractService:
         # 随后又因为超时消息过长写库失败）。等之前文件存在、等的时候不见了 =
         # 不会再回来，必须立刻失败，让上层落问题作品。
         seen_file = False
+        # 从未出现过文件时的宽限窗口。
+        #
+        # 另一类卡死在 v2.6.84 用户实测里出现：伪装分卷会被建出多个任务，第一个
+        # 任务在 ``extract()`` 里把整组改名成标准名，后面任务的 ``source_path``
+        # 指向的伪装名当场消失，「等文件稳定」于是一路 ``continue`` 到 1800 秒，
+        # 任务表现为「卡住」而不是「失败」。这里的语义是：
+        #
+        # - 一开始就看不到文件 ≠ 还在复制，只能给一段很短的存在性宽限；
+        # - 宽限过后仍不存在，说明这个路径根本不会出现（改名 / 移走 / 已被别的
+        #   任务消费），立刻失败，交给上层落问题作品并可重试；
+        # - 一旦看到过文件，后续消失仍按上面的 ``seen_file`` 分支立即失败。
+        #
+        # 宽限窗口只用于吸收「事件比落盘先到」这类瞬时竞态，不需要长。
+        missing_startup_grace = max(
+            self._FILE_MISSING_GRACE_SECONDS,
+            float(getattr(config, 'file_stable_interval', 2) or 2) * 5,
+        )
+        first_missing_at = None
 
         logger.info(f"开始等待文件复制完成: {file_path}")
 
@@ -4871,10 +4883,21 @@ class ExtractService:
                             "文件在等待复制过程中消失，立即失败不再空等: %s", file_path
                         )
                         raise TimeoutError(f"文件在等待复制过程中消失: {file_path}")
+                    if first_missing_at is None:
+                        first_missing_at = current_time
+                        logger.debug("文件尚未出现，进入存在性宽限窗口: %s", file_path)
+                    elif current_time - first_missing_at > missing_startup_grace:
+                        logger.error(
+                            "文件始终未出现（已等待 %.0f 秒），立即失败不再空等: %s",
+                            current_time - first_missing_at,
+                            file_path,
+                        )
+                        raise TimeoutError(f"文件不存在: {file_path}")
                     await asyncio.sleep(config.file_stable_interval)
                     continue
 
                 seen_file = True
+                first_missing_at = None
 
                 # 获取文件大小 + mtime
                 stat = os.stat(file_path)

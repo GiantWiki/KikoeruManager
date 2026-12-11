@@ -18,6 +18,7 @@ import logging
 
 from ..config.settings import get_config
 from ..core.archive_detection import detect_embedded_7z_offset, has_embedded_zip_archive
+from ..core.archive_volume_utils import disguised_zip_volume_role
 from ..core.polyglot_detector import find_embedded_archive
 from ..core.task_engine import Task, TaskType, get_task_engine
 from ..core.password_utils import normalize_password_value
@@ -143,10 +144,51 @@ class FileProcessor:
         except OSError:
             return False
         pattern = re.compile(rf'^{re.escape(base_name)}\.z\d{{2}}$', re.IGNORECASE)
-        return any(
-            entry.casefold() != filename.casefold() and pattern.fullmatch(entry)
-            for entry in entries
-        )
+        for entry in entries:
+            if entry.casefold() == filename.casefold():
+                continue
+            if pattern.fullmatch(entry):
+                return True
+            # 伪装命名的兄弟卷（``X.z删02`` / ``X.z删除ip``）同样是组员。
+            # 不认它们的话，「标准名首卷 + 伪装名尾卷」这种混装分组会被当成
+            # 单体文件，和伪装成员各自建任务，同组出现两个任务互相抢改名。
+            role = disguised_zip_volume_role(entry)
+            if role and role[0].casefold() == base_name.casefold():
+                return True
+        return False
+
+    @staticmethod
+    def _has_disguised_zip_volume_group(file_path: str, base_name: str) -> bool:
+        """判断伪装命名的 ZIP 卷是否属于同目录一个**真实存在**的分卷组。
+
+        组员的两种形态都算：
+
+        1. 干净名：``X.zip`` / ``X.zi`` / ``X.zNN``；
+        2. 伪装名：``X.z删NN`` / ``X.z删除ip`` 等，经
+           :func:`disguised_zip_volume_role` 收敛为 ``zNN`` / ``zip``。
+
+        只有确实存在同组兄弟时才跳过当前成员，避免把「单独的伪装包」
+        （如只丢进来一个 ``X.z删77``）当成组员吞掉。
+        """
+        directory = os.path.dirname(file_path)
+        filename = os.path.basename(file_path)
+        base_prefix = f"{base_name}.".casefold()
+        clean_pattern = re.compile(rf'^{re.escape(base_name)}\.(?:zip|zi|z\d{{2}})$', re.IGNORECASE)
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            return False
+        for entry in entries:
+            if entry.casefold() == filename.casefold():
+                continue
+            if clean_pattern.fullmatch(entry):
+                return True
+            role = disguised_zip_volume_role(entry)
+            if not role:
+                continue
+            if role[0].casefold() == base_name.casefold() and entry.casefold().startswith(base_prefix):
+                return True
+        return False
 
     @staticmethod
     def _inherit_download_password_metadata(file_path: str, engine) -> dict:
@@ -537,6 +579,38 @@ class FileProcessor:
         if ext == '.zi' and self._has_zip_volume_companion(file_path):
             logger.debug(f"[FileProcessor] 跳过截断 ZIP 主卷，等待 .z01: {filename}")
             return False
+
+        # 伪装命名的 ZIP 分卷（``X.z删01`` / ``X.z删02`` / ``X.z删除ip``）。
+        #
+        # 这些名字过不了上面 ``\.z\d{2}$`` 的严格正则，于是会掉进魔数探测：
+        # ZIP 每一段的文件条目都以 ``PK\\x03\\x04`` 开头，所以**中间卷也会被**
+        # ``has_embedded_zip_archive`` 判成「带前缀伪装的 ZIP」→ 每个成员各建
+        # 一个任务。而第一个任务在 ``extract()`` 里会把整组改名成标准名，
+        # 后面那些任务的 ``source_path`` 当场失效，只能等文件稳定超时或报
+        # 「文件不存在」——用户看到的就是「下载任务卡住」。（v2.6.83 用户实测
+        # RJ01571106：``.z删01`` / ``.z删02`` 各建一个任务。）
+        #
+        # 口径：整组只由首卷（``z01``）或已存在的标准主卷建任务；非首卷数字卷和
+        # 末卷（``zip``）一律跳过，除非同组根本不存在首卷/主卷（那是单独的伪装
+        # 单体包，必须照常建任务，不能吞掉）。
+        disguised_role = disguised_zip_volume_role(Path(file_path).name)
+        if disguised_role:
+            role_base, role_target = disguised_role
+            group_exists = self._has_disguised_zip_volume_group(file_path, role_base)
+            if group_exists:
+                if os.path.isfile(os.path.join(os.path.dirname(file_path), f"{role_base}.zip")):
+                    logger.debug(
+                        "[FileProcessor] 跳过伪装 ZIP 分卷，等待标准主卷: %s", filename
+                    )
+                    return False
+                if role_target != 'z01':
+                    logger.debug(
+                        "[FileProcessor] 跳过伪装 ZIP 非首卷，等待首卷建任务: %s", filename
+                    )
+                    return False
+                logger.debug(
+                    "[FileProcessor] 伪装 ZIP 首卷由自己建任务: %s", filename
+                )
 
         # 旧式 RAR 分卷: .r00, .r01, ...，应该由 *.rar 主文件触发处理
         rar_old_match = re.search(r'\.r(\d{2})$', filename)

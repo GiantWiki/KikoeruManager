@@ -6284,3 +6284,77 @@ class TestVolumeMemberGuard:
 
         result = await service._prepare_embedded_archive(str(p), task, materialize=True)
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# 问题 4：源文件在等文件稳定期间消失，不能空等到 1800 秒
+#
+# v2.6.83 用户实测：伪装分卷组被建成多个任务，第一个任务把整组改名成标准卷名，
+# 后续任务的 source_path 指向的伪装名当场不存在。旧实现在「文件不存在」分支里
+# 静默 continue，于是一路空等到 max_wait=1800 秒，任务表现为「卡住」而不是
+# 「失败」。修复后：
+#   - 从未出现过 → 极短存在性宽限（吸收「事件先到、落盘后到」），过后立刻失败；
+#   - 出现过又消失 → 立即失败，不再空等。
+# ---------------------------------------------------------------------------
+
+
+class TestWaitFileStableGrace:
+    """``_wait_file_stable`` 的存在性判定。"""
+
+    @pytest.fixture
+    def temp_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yield tmpdir
+
+    @staticmethod
+    def _fast_service():
+        """把间隔与宽限压到毫秒级，避免测试真等 10 秒。"""
+        service = ExtractService()
+        service._FILE_MISSING_GRACE_SECONDS = 0.02
+        service.config.processing.file_stable_interval = 0.01
+        return service
+
+    def test_missing_file_fails_fast_instead_of_waiting_timeout(self, temp_dir):
+        service = self._fast_service()
+        missing = os.path.join(temp_dir, "never_exists.zip")
+
+        started = time.monotonic()
+        with pytest.raises(TimeoutError) as exc_info:
+            asyncio.run(service._wait_file_stable(missing, None, 1800))
+        elapsed = time.monotonic() - started
+
+        assert "文件不存在" in str(exc_info.value)
+        # 关键断言：远小于 max_wait。宽限窗口本身就是毫秒级。
+        assert elapsed < 5, f"文件从未出现时不应空等 1800 秒，实际 {elapsed:.1f}s"
+
+    def test_vanished_file_fails_immediately(self, temp_dir):
+        service = self._fast_service()
+        vanished = os.path.join(temp_dir, "vanished.zip")
+        with open(vanished, "wb") as fp:
+            fp.write(b"\0" * 4096)
+
+        async def _run():
+            async def _delete_soon():
+                await asyncio.sleep(0.02)
+                os.remove(vanished)
+
+            asyncio.create_task(_delete_soon())
+            await service._wait_file_stable(vanished, None, 1800)
+
+        started = time.monotonic()
+        with pytest.raises(TimeoutError) as exc_info:
+            asyncio.run(_run())
+        elapsed = time.monotonic() - started
+
+        assert "消失" in str(exc_info.value)
+        assert elapsed < 5, f"文件消失后不应空等，实际 {elapsed:.1f}s"
+
+    def test_stable_file_still_passes(self, temp_dir):
+        """回归护栏：正常稳定文件不能被新的存在性判定误杀。"""
+        service = self._fast_service()
+        stable = os.path.join(temp_dir, "stable.zip")
+        with open(stable, "wb") as fp:
+            fp.write(b"\0" * 4096)
+
+        asyncio.run(service._wait_file_stable(stable, None, 60))
+        assert os.path.exists(stable)
