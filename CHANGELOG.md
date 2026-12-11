@@ -2,6 +2,20 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.83（2026-12-11）
+
+### 修复
+- **直接把伪装分卷丢进输入目录，任务仍卡在「分卷压缩包后缀无法识别」等用户手工改名**（v2.6.82 只修了嵌套场景，漏了顶层入口）：v2.6.82 新增的 `_repair_disguised_volume_names()` 只挂在 `_extract_nested_archives()` 的阶段 0b，也就是「外层压缩包已经解开、伪装卷出现在产物目录里」时才会执行。用户的实际用法是把 `RJxxxxxxx.z删01` / `RJxxxxxxx.z删除ip` 直接放进输入目录或下载目录，此时 `extract()` 走的是顶层单文件分支，根本不经过嵌套阶段：`_detect_volume_set()` 按 `\.z\d{2}$` 认不出 `.z删01` 直接返回 None，`_build_zip_volume_set()` 又因 `X.zip` 不存在而放弃，最终 `_maybe_raise_disguised_volume_set()` 抛出 `DisguisedVolumeSetError`，任务停在那里等用户手工改名。现新增 `_repair_top_level_disguised_volumes()`，在 `extract()` 的 `detect_type` 阶段之后、分卷探测之前补跑一次改名，让顶层源文件和嵌套产物走同一套清理规则。修复自 v1.5.43 引入伪装多卷探测机制起存在，v1.5.43 至 v2.6.82 全部受影响。
+
+### 工程
+- `_repair_disguised_volume_names()` 新增可选参数 `only_base`：顶层单文件解压时只处理当前压缩包这一组分卷，避免顺带改名同目录下其它任务的分卷组；嵌套目录扫描保持 `None`（整目录处理），行为不变。
+- 新增 `_rollback_disguised_volume_remap()`，并在 `_cleanup_extract_runtime_state()` 末尾串在其它 remap 回滚之后：顶层改名发生在所有 `remap` 之前，所以回滚顺序必须反过来。回滚遵守两条硬约束——原名已被占用时跳过不覆盖、`renamed` 已不存在时跳过。
+- 密码库查询范围补上 `disguised_volume_remap.source_path`：用户的解压密码可能按伪装名的 base 或文件名存过条目，改名后必须把原始路径留在查询范围内，否则会漏掉已存密码。
+- 补 6 个用例覆盖 `only_base` 分组隔离、顶层改名与 metadata 落盘、干净包不改名、当前任务不成组时不碰别的 base、回滚还原原名、回滚绝不覆盖已占用的原名。
+- 额外做了真实字节级验证（脚本临时生成真 ZIP 后按字节切片成三卷、再改名为伪装名）：断言修复前 `_detect_volume_set` 返回 None、修复后返回 `zip_volume_main` 且三卷齐全、回滚后三段伪装名全部还原。同时验证了任务入口是**首卷**（`.z删01`）时同样能整组修复，避免 watcher 挑中首卷时修复落空。该脚本验证完已删除，未入库。
+
+---
+
 ## v2.6.82（2026-12-11）
 
 ### 修复
