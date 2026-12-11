@@ -6,12 +6,17 @@
 
 ### 修复
 - **直接把伪装分卷丢进输入目录，任务仍卡在「分卷压缩包后缀无法识别」等用户手工改名**（v2.6.82 只修了嵌套场景，漏了顶层入口）：v2.6.82 新增的 `_repair_disguised_volume_names()` 只挂在 `_extract_nested_archives()` 的阶段 0b，也就是「外层压缩包已经解开、伪装卷出现在产物目录里」时才会执行。用户的实际用法是把 `RJxxxxxxx.z删01` / `RJxxxxxxx.z删除ip` 直接放进输入目录或下载目录，此时 `extract()` 走的是顶层单文件分支，根本不经过嵌套阶段：`_detect_volume_set()` 按 `\.z\d{2}$` 认不出 `.z删01` 直接返回 None，`_build_zip_volume_set()` 又因 `X.zip` 不存在而放弃，最终 `_maybe_raise_disguised_volume_set()` 抛出 `DisguisedVolumeSetError`，任务停在那里等用户手工改名。现新增 `_repair_top_level_disguised_volumes()`，在 `extract()` 的 `detect_type` 阶段之后、分卷探测之前补跑一次改名，让顶层源文件和嵌套产物走同一套清理规则。修复自 v1.5.43 引入伪装多卷探测机制起存在，v1.5.43 至 v2.6.82 全部受影响。
+- **伪装命名的分卷组被拆成多个任务，首个任务改名后其余任务空等到超时，表现为「任务卡住」而不是失败**：输入目录里出现 `RJxxxxxxx.z删01` / `RJxxxxxxx.z删02` / `RJxxxxxxx.z删除ip` 这种整组伪装命名的 ZIP 分卷时，这三个后缀都过不了 `\.z\d{2}$` 严格正则，于是每个成员各自掉进魔数探测；由于 ZIP 每段的条目都以 `PK\x03\x04` 开头，`has_embedded_zip_archive` 把**中间卷也**当成「带前缀伪装的 ZIP」，三个成员各建一个任务。第一个任务在 `extract()` 里把整组改名成标准卷名后，后面任务的 `source_path` 指向的伪装名当场失效，而 `_wait_file_stable` 对「文件不存在」只是一路 `continue`，于是空等到 `max_wait=1800` 秒。现两处一起修：**建任务口径收紧**为「整组只由首卷 `z01` 或已存在的干净主卷建任务，非首卷数字卷与末卷一律跳过」；同时**等待稳定区分「从未出现」与「出现过又消失」**——后者立即失败，前者只给一小段存在性宽限（下限 10 秒，随 `file_stable_interval` 放大），不再白等 1800 秒。同组不存在任何兄弟文件时仍照常建任务，单独的伪装单体包不会被吞掉；干净包与标准 `z01`/`z02`/`zip` 分卷组行为不变。本问题同样自 v1.5.43 起存在。该「整组只建一个任务」链路目前是**按代码路径推导 + 构造样本验证**（同一目录放入三卷后断言各成员 `is_archive`），尚未在真实用户样本上观测到多任务并存。
 
 ### 工程
 - `_repair_disguised_volume_names()` 新增可选参数 `only_base`：顶层单文件解压时只处理当前压缩包这一组分卷，避免顺带改名同目录下其它任务的分卷组；嵌套目录扫描保持 `None`（整目录处理），行为不变。
 - 新增 `_rollback_disguised_volume_remap()`，并在 `_cleanup_extract_runtime_state()` 末尾串在其它 remap 回滚之后：顶层改名发生在所有 `remap` 之前，所以回滚顺序必须反过来。回滚遵守两条硬约束——原名已被占用时跳过不覆盖、`renamed` 已不存在时跳过。
 - 密码库查询范围补上 `disguised_volume_remap.source_path`：用户的解压密码可能按伪装名的 base 或文件名存过条目，改名后必须把原始路径留在查询范围内，否则会漏掉已存密码。
-- 补 6 个用例覆盖 `only_base` 分组隔离、顶层改名与 metadata 落盘、干净包不改名、当前任务不成组时不碰别的 base、回滚还原原名、回滚绝不覆盖已占用的原名。
+- 伪装卷判定下沉到 `archive_volume_utils`（新增 `is_disguised_volume_suffix` / `clean_disguised_suffix` / `clean_disguised_zip_volume_target` / `disguised_zip_volume_role`），由 `file_processor` 与 `extract_service` 共用同一份规则。原先 `file_processor` 要复用该规则只能反向 `import extract_service`，会产生循环依赖。判定口径：含任何非 ASCII 字符即视为伪装，或命中 `删除` / `deleted` / `fake` / `junk`；**不纳入** `del` / `rm` 等短前缀，避免误伤 `delta` / `rmvb` 这类合法英文名。
+- `extract_service` 新增类属性 `_FILE_MISSING_GRACE_SECONDS = 10.0`，用于把「文件从未出现」的宽限窗口压到可测试的毫秒级；实际宽限取 `max(10.0, file_stable_interval * 5)`。
+- 补 6 个用例覆盖 `only_base` 分组隔离、顶层改名与 metadata 落盘、干净包不改名、当前任务不成组时不碰别的 base、回滚还原原名、回滚绝不覆盖已占用的原名（`test_extract_service.py`）。
+- 补 6 个用例覆盖完整伪装组只在首卷建单任务、混装组、已有干净主卷时让位、孤立伪装包仍建任务、普通与标准分卷组回归护栏，以及一条跨模块同源断言（确认 `file_processor` 与 `extract_service` 看到的是同一份规则，含 `delta01` / `rmvb` 不得被判伪装的负例）（`test_disguised_zip_volume_grouping.py`）。
+- 补 3 个用例覆盖文件从未出现快速失败、出现后消失立即失败、正常稳定文件不被新逻辑误杀（`TestWaitFileStableGrace`）。
 - 额外做了真实字节级验证（脚本临时生成真 ZIP 后按字节切片成三卷、再改名为伪装名）：断言修复前 `_detect_volume_set` 返回 None、修复后返回 `zip_volume_main` 且三卷齐全、回滚后三段伪装名全部还原。同时验证了任务入口是**首卷**（`.z删01`）时同样能整组修复，避免 watcher 挑中首卷时修复落空。该脚本验证完已删除，未入库。
 
 ---
