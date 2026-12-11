@@ -1,9 +1,11 @@
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -3019,3 +3021,96 @@ async def test_baidu_dir_share_does_not_double_wrap_group_folder(monkeypatch):
         os.path.join("RJ01738799(1)(southplus@能代)", "RJ01738799(1).part1.rar"),
         os.path.join("RJ01738799(1)(southplus@能代)", "RJ01738799(1).part2.rar"),
     ]
+
+
+def test_pcsgo_work_roots_prefers_temp_path_then_data_path(monkeypatch, tmp_path):
+    """BaiduPCS-Go 工作区候选根顺序：temp_path 优先，DATA_PATH 次之，系统临时目录兜底。
+
+    temp_path 优先是为了和 download_root 同卷（下载完成后 os.replace 原子改名）；
+    DATA_PATH 放中间是因为 entrypoint 已把它 chown 给运行身份，跨卷但保证可写。
+    """
+    service = BaiduNetdiskService()
+    config = DummyConfig()
+    config.storage.temp_path = str(tmp_path)
+    monkeypatch.setattr("app.core.baidu_netdisk_service.get_config", lambda: config)
+    monkeypatch.setenv("DATA_PATH", "/fake/data")
+
+    roots = service._pcsgo_work_roots()
+
+    assert roots[0] == os.path.join(os.path.abspath(str(tmp_path)), "baidu_netdisk_pcsgo")
+    assert roots[1].endswith(os.path.join(".runtime", "baidu_netdisk_pcsgo"))
+    assert os.path.abspath("/fake/data") in roots[1]
+    assert roots[-1] == os.path.join(tempfile.gettempdir(), "baidu_netdisk_pcsgo")
+    # 不允许重复候选：temp_path 与 DATA_PATH 配成同一个目录时要去重
+    assert len(roots) == len(set(roots))
+
+
+def test_pcsgo_work_roots_uses_dirname_for_login_and_quota(monkeypatch, tmp_path):
+    """login / quota 与主工作区共用同一套候选根策略，只是目录名不同。"""
+    service = BaiduNetdiskService()
+    config = DummyConfig()
+    config.storage.temp_path = str(tmp_path)
+    monkeypatch.setattr("app.core.baidu_netdisk_service.get_config", lambda: config)
+
+    assert service._pcsgo_work_roots("baidu_netdisk_login")[0].endswith("baidu_netdisk_login")
+    assert service._pcsgo_work_roots("baidu_netdisk_quota")[0].endswith("baidu_netdisk_quota")
+
+
+def test_prepare_pcsgo_work_root_falls_back_when_first_root_unwritable(monkeypatch, tmp_path):
+    """首选根不可写时必须回退到下一候选根。
+
+    这是 v2.6.81 修复的核心场景：旧版本以 root 建出的 755 控制目录，降权运行后
+    mkdtemp 会撞 [Errno 13]，旧代码没有回退，整条下载 / 上传任务直接失败。
+    """
+    service = BaiduNetdiskService()
+    config = DummyConfig()
+    config.storage.temp_path = str(tmp_path)
+    monkeypatch.setattr("app.core.baidu_netdisk_service.get_config", lambda: config)
+
+    blocked_root = os.path.join(os.path.abspath(str(tmp_path)), "baidu_netdisk_pcsgo")
+    fallback_root = os.path.join(os.path.abspath(str(tmp_path)), "fallback", "baidu_netdisk_pcsgo")
+    monkeypatch.setattr(
+        service,
+        "_pcsgo_work_roots",
+        lambda dirname="baidu_netdisk_pcsgo": [blocked_root, fallback_root],
+    )
+
+    real_makedirs = os.makedirs
+
+    def fake_makedirs(path, *args, **kwargs):
+        if str(path) == blocked_root:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_makedirs(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "makedirs", fake_makedirs)
+
+    work_dir = service._prepare_pcsgo_work_root("task-1", "download")
+
+    assert work_dir.startswith(fallback_root)
+
+
+def test_prepare_pcsgo_work_root_raises_actionable_error_when_all_roots_fail(monkeypatch):
+    """所有候选根都不可写时要抛带处置建议的 BaiduNetdiskError，而不是裸 OSError。"""
+    service = BaiduNetdiskService()
+    monkeypatch.setattr("app.core.baidu_netdisk_service.get_config", lambda: DummyConfig())
+    monkeypatch.setattr(
+        service,
+        "_pcsgo_work_roots",
+        lambda dirname="baidu_netdisk_pcsgo": ["/cand-a/baidu_netdisk_pcsgo", "/cand-b/baidu_netdisk_pcsgo"],
+    )
+
+    def deny(path, *args, **kwargs):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+
+    monkeypatch.setattr(os, "makedirs", deny)
+
+    with pytest.raises(BaiduNetdiskError) as excinfo:
+        service._prepare_pcsgo_work_root("task-2", "download")
+
+    message = str(excinfo.value)
+    # 必须给出可执行的处置建议，不能只说 denied
+    assert "PUID" in message
+    assert "chown" in message
+    # 必须列出尝试过的路径，方便定位是哪一块卷没权限
+    assert "/cand-a/baidu_netdisk_pcsgo" in message
+    assert "/cand-b/baidu_netdisk_pcsgo" in message

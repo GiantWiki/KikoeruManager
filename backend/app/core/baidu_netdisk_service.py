@@ -399,6 +399,88 @@ class BaiduNetdiskService:
             root = os.path.join(get_config().storage.temp_path, "baidu_netdisk_downloads")
         return os.path.abspath(root)
 
+    def _pcsgo_work_roots(self, dirname: str = "baidu_netdisk_pcsgo") -> List[str]:
+        """BaiduPCS-Go 临时工作区的候选根，按优先级排序。
+
+        工作区只放「下载中转文件 / 上传暂存 / 每任务的 BaiduPCS-Go 配置」，
+        不是用户数据，因此不应无条件占用业务卷上的临时目录。
+
+        历史缺陷：这里曾固定用 ``storage.temp_path/baidu_netdisk_pcsgo``。该目录
+        一旦由旧版本以 root 建出（755），v2.6.78 起按 ``PUID`` / ``PGID`` 降权运行后
+        就变成「进得去、写不了」，``tempfile.mkdtemp`` 直接撞
+        ``[Errno 13] Permission denied``，表现为百度网盘下载 / 上传任务整体失败。
+        同类的 ``baidu_netdisk_login`` / ``baidu_netdisk_quota`` 也走这条路径。
+
+        排序原则：**同卷优先**，跨卷只作最后兜底。下载完成后要把中转文件搬到
+        ``download_root`` 的最终路径，同卷时 ``os.replace`` 是原子改名；跨卷会退化成
+        整文件流式复制（``move_path_efficient``），大文件慢一个量级甚至更快打满网卡。
+        因此顺序为：
+        1. ``temp_path`` 下（默认与 ``download_root`` 同卷，是最优解）；
+        2. ``DATA_PATH``（entrypoint 已 chown 给运行身份，跨卷但一定可写）；
+        3. 系统临时目录（最后的兜底，连 DATA_PATH 都没写权限时）。
+
+        每个候选根是否真的可写由调用方用实际 ``makedirs`` 探测，这里只给顺序。
+        """
+        candidates: List[str] = []
+
+        temp_path = str(getattr(get_config().storage, "temp_path", "") or "").strip()
+        if temp_path:
+            candidates.append(os.path.join(os.path.abspath(temp_path), dirname))
+
+        data_path = str(os.environ.get("DATA_PATH") or "").strip()
+        if data_path:
+            candidates.append(
+                os.path.join(os.path.abspath(data_path), ".runtime", dirname)
+            )
+
+        candidates.append(os.path.join(tempfile.gettempdir(), dirname))
+
+        # 去重但保持顺序：temp_path 与 DATA_PATH 可能被配成同一个目录。
+        ordered: List[str] = []
+        for candidate in candidates:
+            if candidate not in ordered:
+                ordered.append(candidate)
+        return ordered
+
+    def _prepare_pcsgo_work_root(
+        self,
+        task_id: str,
+        purpose: str,
+        dirname: str = "baidu_netdisk_pcsgo",
+    ) -> str:
+        """建出一个真正可写的 BaiduPCS-Go 工作目录，返回其绝对路径。
+
+        必须先把根目录和本次任务子目录都建出来再返回：``tempfile.mkdtemp`` 的
+        ``dir`` 参数要求父目录事先存在，而「父目录存在但不可写」正是本缺陷的形态，
+        所以不能只看 ``os.path.isdir``，要真的写一次。
+
+        所有候选都失败时抛带处置建议的 ``BaiduNetdiskError``，而不是让裸
+        ``OSError`` 冒到任务失败信息里变成一句没有上下文的 ``[Errno 13]``。
+        """
+        attempted: List[str] = []
+        last_error: Optional[OSError] = None
+        for work_root in self._pcsgo_work_roots(dirname):
+            attempted.append(work_root)
+            try:
+                os.makedirs(work_root, exist_ok=True)
+                work_dir = tempfile.mkdtemp(prefix=f"{task_id}_{purpose}_", dir=work_root)
+            except OSError as exc:
+                last_error = exc
+                continue
+            if len(attempted) > 1:
+                logger.info(
+                    "[百度网盘诊断] %s 工作目录已回退到 %s（首选根不可写）",
+                    purpose,
+                    work_dir,
+                )
+            return work_dir
+        raise BaiduNetdiskError(
+            f"无法创建百度网盘临时工作目录（已尝试 {', '.join(attempted)}）。该目录只用于"
+            f"存放 BaiduPCS-Go 的中转文件与独立配置，不属于用户数据：Docker 部署请确认"
+            f"已设置 PUID / PGID 且 DATA_PATH（容器内 /app/data）挂载可写；宿主侧可对上述"
+            f"目录执行 chown -R <PUID>:<PGID> 后重试。最后一次错误: {last_error}"
+        ) from last_error
+
     def _default_upload_remote_dir(self) -> str:
         value = str(getattr(self._config(), "upload_default_remote_dir", "") or "").strip()
         return self._normalize_remote_dir(value or "/KikoeruManager")
@@ -2242,9 +2324,9 @@ class BaiduNetdiskService:
             raise BaiduNetdiskError("百度账号密码不能为空")
 
         pcsgo_path = self._resolve_baidu_pcs_go_path()
-        work_root = os.path.join(str(get_config().storage.temp_path or tempfile.gettempdir()), "baidu_netdisk_login")
-        os.makedirs(work_root, exist_ok=True)
-        work_dir = tempfile.mkdtemp(prefix="pcsgo_login_", dir=work_root)
+        work_dir = self._prepare_pcsgo_work_root(
+            "login", "pcsgo", "baidu_netdisk_login"
+        )
         config_dir = os.path.join(work_dir, "config")
         os.makedirs(config_dir, exist_ok=True)
         env = os.environ.copy()
@@ -3244,9 +3326,9 @@ class BaiduNetdiskService:
 
     async def _fetch_quota_by_pcsgo(self, cookie: str) -> Dict[str, Any]:
         pcsgo_path = self._resolve_baidu_pcs_go_path()
-        work_root = os.path.join(str(get_config().storage.temp_path or tempfile.gettempdir()), "baidu_netdisk_quota")
-        os.makedirs(work_root, exist_ok=True)
-        work_dir = tempfile.mkdtemp(prefix="pcsgo_quota_", dir=work_root)
+        work_dir = self._prepare_pcsgo_work_root(
+            "quota", "pcsgo", "baidu_netdisk_quota"
+        )
         config_dir = os.path.join(work_dir, "config")
         os.makedirs(config_dir, exist_ok=True)
         env = os.environ.copy()
@@ -4153,9 +4235,7 @@ class BaiduNetdiskService:
         )
         conflict_policy = self._upload_conflict_policy(metadata.get("conflict_policy"))
         pcsgo_path = self._resolve_baidu_pcs_go_path()
-        work_root = os.path.join(get_config().storage.temp_path, "baidu_netdisk_pcsgo")
-        os.makedirs(work_root, exist_ok=True)
-        work_dir = tempfile.mkdtemp(prefix=f"{task.id}_upload_", dir=work_root)
+        work_dir = self._prepare_pcsgo_work_root(task.id, "upload")
         savedir = os.path.join(work_dir, "upload")
         os.makedirs(savedir, exist_ok=True)
         config_dir = os.path.join(work_dir, "config")
@@ -5125,9 +5205,7 @@ class BaiduNetdiskService:
         # 各自的 finally 里删掉对方正在写入的中转文件，表现为文件丢失/大小不一致。
         moving_path = self._download_moving_path_for_row(task, target_path, row)
         pcsgo_path = self._resolve_baidu_pcs_go_path()
-        work_root = os.path.join(get_config().storage.temp_path, "baidu_netdisk_pcsgo")
-        os.makedirs(work_root, exist_ok=True)
-        work_dir = tempfile.mkdtemp(prefix=f"{task.id}_", dir=work_root)
+        work_dir = self._prepare_pcsgo_work_root(task.id, "download")
         savedir = os.path.join(work_dir, "download")
         os.makedirs(savedir, exist_ok=True)
         config_dir = os.path.join(work_dir, "config")
