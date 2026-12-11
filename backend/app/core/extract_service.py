@@ -2643,6 +2643,9 @@ class ExtractService:
         await self._rollback_zip_numeric_remap(task)
         await self._rollback_zip_missing_main_remap(task)
         await self._rollback_part_exe_remap(task)
+        # 顶层伪装卷改名（_repair_top_level_disguised_volumes）在所有 remap 之前执行，
+        # 所以回滚放在最后：先把下游 remap 还原，再还原本层的「伪装后缀 → 干净后缀」。
+        await self._rollback_disguised_volume_remap(task)
 
     async def extract(self, task: Task) -> Optional[str]:
         """
@@ -2680,6 +2683,15 @@ class ExtractService:
         # 2. 修复后缀名
         self._set_extract_meta(task, extract_stage="detect_type")
         task.update_progress(10, "检测文件类型")
+        # 顶层伪装分卷修复：ZIP 分卷组的末卷（承载中央目录）必须叫 ``X.zip``，而下载源
+        # / 转存常把中文伪装词塞进末卷名（``X.z删除ip``）。``_build_zip_volume_set`` 第一
+        # 步就按 ``X.zip`` 做存在性判断，名字对不上时整组落空；只有 ``.z01`` 时
+        # ``_build_zip_missing_main_volume_set`` 又凑不出两卷，最终走到
+        # ``_maybe_raise_disguised_volume_set`` 抛 DisguisedVolumeSetError，任务停在
+        # 「分卷压缩包后缀无法识别」等用户手工改名（用户实测 RJ01771381）。
+        # 既有 ``_repair_disguised_volume_names`` 只挂在嵌套解压的阶段 0b，顶层源文件
+        # 根本不经过那里，所以必须在分卷探测之前补跑一遍。
+        archive_path = await self._repair_top_level_disguised_volumes(archive_path, task)
         # ⚠️ 顺序很重要：分卷探测必须跑在「剥离前缀壳生成 polyglot 临时视图」之前。
         #
         # 历史缺陷（用户 RJ01625284「正确密码却报 Wrong password / Headers Error」）：
@@ -2830,6 +2842,9 @@ class ExtractService:
                 ((task.task_metadata or {}).get("exe_e_remap") or {}).get("source_path"),
                 ((task.task_metadata or {}).get("zip_numeric_remap") or {}).get("source_path"),
                 ((task.task_metadata or {}).get("part_exe_remap") or {}).get("source_path"),
+                # 顶层伪装卷改名：密码库可能按伪装名的 base 或文件名建条目，
+                # 改名后必须把原始路径也留在查询范围内，否则会漏掉用户已存的密码。
+                ((task.task_metadata or {}).get("disguised_volume_remap") or {}).get("source_path"),
                 original_archive_path,
                 archive_path,
             ]
@@ -5479,7 +5494,11 @@ class ExtractService:
             logger.warning("[嵌套 SFX 分卷修复] 扫描失败（忽略，继续扫描）: %s", exc)
         return rename_map
 
-    async def _repair_disguised_volume_names(self, directory: str) -> Dict[str, str]:
+    async def _repair_disguised_volume_names(
+        self,
+        directory: str,
+        only_base: Optional[str] = None,
+    ) -> Dict[str, str]:
         """把「末卷被伪装」的 ZIP 分卷组改名回标准卷名，交给既有分卷链路接管。
 
         根因（用户实测 RJ01771381）：ZIP 分卷组的**末卷**是 ``X.zip``，用户样本里
@@ -5500,6 +5519,12 @@ class ExtractService:
           None），故末卷场景必须走这里新增的 ``_clean_disguised_zip_volume_target``。
 
         Returns: `{old_path: new_path}` 改名映射；空 dict 表示无修复。
+
+        Args:
+            directory: 待修复的目录。
+            only_base: 只处理这一组分卷（base 名严格相等）。顶层单文件解压时传当前
+                压缩包的 base 名，避免顺带改名同目录下**其它任务**的分卷组；嵌套
+                目录扫描保持 ``None``（整目录处理）。
         """
         rename_map: Dict[str, str] = {}
         try:
@@ -5519,6 +5544,8 @@ class ExtractService:
             base_name, suffix = filename.split('.', 1)
             # base 太短时 ``X.zip`` 这类通用名容易误伤同目录无关文件，直接放过
             if len(base_name) < 3:
+                continue
+            if only_base is not None and base_name != only_base:
                 continue
             if not self._is_disguised_volume_suffix(suffix):
                 continue
@@ -5585,6 +5612,125 @@ class ExtractService:
                 logger.info("[伪装卷修复] %s → %s (%s B)", filename, new_name, size)
 
         return rename_map
+
+    async def _repair_top_level_disguised_volumes(self, archive_path: str, task: Task) -> str:
+        """在**顶层**源文件上补跑一次伪装分卷改名，再交给分卷探测。
+
+        ``_repair_disguised_volume_names`` 原本只挂在 ``_extract_nested_archives``
+        的阶段 0b，也就是「已经把外层压缩包解开、在产物目录里」时才会执行。用户直接把
+        伪装卷丢进输入目录（``/input/RJxxxxxxx.z删01`` + ``RJxxxxxxx.z删除ip``）时，
+        ``extract()`` 根本走不到嵌套阶段：
+
+        1. ``_detect_volume_set`` 按 ``\\.z\\d{2}$`` 认不出 ``.z删01`` → 返回 None；
+        2. ``_build_zip_volume_set`` 也因 ``X.zip`` 不存在而放弃；
+        3. ``_maybe_raise_disguised_volume_set`` 命中启发式 → 抛
+           ``DisguisedVolumeSetError``，任务停在「分卷压缩包后缀无法识别」，用户必须
+           手工改名才能继续。
+
+        这里在分卷探测之前先按当前压缩包的 base 名做一次同目录改名，让它落回既有分卷
+        链路。改名映射写进 ``task_metadata['disguised_volume_remap']``，
+        ``_cleanup_extract_runtime_state`` 在成功 / 失败 / 取消各分支统一还原，用户源
+        目录最终保持原样。
+
+        Args:
+            archive_path: 当前任务的源压缩包路径。
+            task: 当前任务，用于记录可回滚的改名映射。
+
+        Returns:
+            改名后应当继续使用的压缩包路径（源文件本身被改名时是新路径，否则原样返回）。
+        """
+        directory = os.path.dirname(archive_path)
+        if not directory or not os.path.isdir(directory):
+            return archive_path
+
+        filename = os.path.basename(archive_path)
+        if '.' not in filename:
+            return archive_path
+        base_name = filename.split('.', 1)[0]
+        if len(base_name) < 3:
+            # 与 ``_repair_disguised_volume_names`` 的守卫保持一致：base 太短时
+            # ``X.zip`` 这类通用名容易误伤同目录无关文件。
+            return archive_path
+
+        try:
+            rename_map = await self._repair_disguised_volume_names(directory, only_base=base_name)
+        except Exception as exc:
+            # 改名只是「让后续链路能顺一点」的增强，失败必须退回原路径继续走既有流程，
+            # 不能因为一次 rename 失败把整个任务判死。
+            logger.warning("[伪装卷修复] 顶层修复失败（忽略，继续原流程）: %s", exc)
+            return archive_path
+
+        if not rename_map:
+            return archive_path
+
+        self._set_extract_meta(
+            task,
+            disguised_volume_remap={
+                'source_path': archive_path,
+                'rename_map': [
+                    {'original': old_path, 'renamed': new_path}
+                    for old_path, new_path in rename_map.items()
+                ],
+            },
+        )
+        logger.info(
+            "[伪装卷修复] 顶层修复 %s 个文件（base=%s, dir=%s）",
+            len(rename_map),
+            base_name,
+            directory,
+        )
+
+        renamed_archive = rename_map.get(archive_path)
+        if renamed_archive:
+            logger.info(
+                "[Extract] 源压缩包已从伪装卷名修复: %s -> %s",
+                archive_path,
+                renamed_archive,
+            )
+            task.source_path = renamed_archive
+            return renamed_archive
+        return archive_path
+
+    async def _rollback_disguised_volume_remap(self, task: Task) -> None:
+        """还原 ``_repair_top_level_disguised_volumes`` 做过的改名。
+
+        与其它 *_remap 回滚保持同一语义：只把 ``renamed`` 改回 ``original``，文件已不在
+        原位或原名已被占用就跳过并记日志，绝不覆盖用户其它文件。
+        """
+        meta = (task.task_metadata or {}).get('disguised_volume_remap')
+        if not meta or not isinstance(meta, dict):
+            return
+
+        rename_map = meta.get('rename_map') or []
+        for entry in reversed(rename_map):
+            if not isinstance(entry, dict):
+                continue
+            original = str(entry.get('original') or '').strip()
+            renamed = str(entry.get('renamed') or '').strip()
+            if not original or not renamed:
+                continue
+            if not os.path.exists(renamed):
+                logger.info("[伪装卷修复] 跳过回滚（文件已不在原位）: %s", renamed)
+                continue
+            if os.path.exists(original):
+                logger.warning("[伪装卷修复] 跳过回滚（原文件名已被占用）: %s", original)
+                continue
+            try:
+                await asyncio.to_thread(os.rename, renamed, original)
+                logger.info("[伪装卷修复] 回滚改名: %s -> %s", renamed, original)
+            except OSError as exc:
+                logger.warning(
+                    "[伪装卷修复] 回滚改名失败: %s -> %s, %s", renamed, original, exc
+                )
+
+        if task.task_metadata is not None:
+            task.task_metadata.pop('disguised_volume_remap', None)
+
+        # source_path 若被改写成新卷名，失败回滚后必须指回原始路径，否则归档 /
+        # 重试会拿着一个已经不存在的文件名去找文件。
+        source_path = str(meta.get('source_path') or '').strip()
+        if source_path and os.path.exists(source_path):
+            task.source_path = source_path
 
     async def _remap_nested_sfx_rar_part_first_volumes(self, directory: str) -> Dict[str, str]:
         """把已确认的嵌套 WinRAR SFX 首卷 `.part1.exe` 规范为 `.part1.rar`。

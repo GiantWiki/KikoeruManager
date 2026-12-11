@@ -5172,6 +5172,169 @@ Encrypted = +
         assert await extract_service._repair_disguised_volume_names(temp_dir) == {}
 
     @pytest.mark.asyncio
+    async def test_repair_disguised_volume_names_only_base_scoped(
+        self, extract_service, temp_dir
+    ):
+        """``only_base`` 只改名指定 base 的组，同目录其它组必须原样保留。
+
+        顶层单文件解压时会传当前压缩包的 base 名；若不加作用域，解压 A 会顺带把
+        同目录 B 组的分卷也改名，B 的任务随后按旧名找文件必然失败。
+        """
+        a_z01 = os.path.join(temp_dir, 'RJ00000007.z删01')
+        a_last = os.path.join(temp_dir, 'RJ00000007.z删除ip')
+        b_z01 = os.path.join(temp_dir, 'RJ00000008.z删01')
+        b_last = os.path.join(temp_dir, 'RJ00000008.z删除ip')
+        for path, magic in (
+            (a_z01, b'PK\x03\x04'), (a_last, b''),
+            (b_z01, b'PK\x03\x04'), (b_last, b''),
+        ):
+            self._write_fake_volume(path, magic, total_size=8 * 1024)
+
+        rename_map = await extract_service._repair_disguised_volume_names(
+            temp_dir, only_base='RJ00000007'
+        )
+
+        assert {
+            os.path.basename(old): os.path.basename(new)
+            for old, new in rename_map.items()
+        } == {
+            'RJ00000007.z删01': 'RJ00000007.z01',
+            'RJ00000007.z删除ip': 'RJ00000007.zip',
+        }
+
+        # B 组两个文件都不能被动
+        assert os.path.exists(b_z01)
+        assert os.path.exists(b_last)
+        assert not os.path.exists(os.path.join(temp_dir, 'RJ00000008.zip'))
+        assert not os.path.exists(os.path.join(temp_dir, 'RJ00000008.z01'))
+
+    @pytest.mark.asyncio
+    async def test_repair_top_level_disguised_volumes_renames_source_and_meta(
+        self, extract_service, temp_dir
+    ):
+        """用户实测 RJ01571104：伪装卷直接落在输入目录，顶层就要改成标准名。
+
+        ``extract()`` 在分卷探测之前调用本方法；源文件本身是伪装末卷时必须返回改名
+        后的新路径，否则 ``_detect_volume_set`` 仍按旧名探测、必然落空，任务会停在
+        「分卷压缩包后缀无法识别」等用户手工改名。
+        """
+        z01 = os.path.join(temp_dir, 'RJ01571104.z删01')
+        last = os.path.join(temp_dir, 'RJ01571104.z删除ip')
+        self._write_fake_volume(z01, b'PK\x03\x04', total_size=8 * 1024)
+        self._write_fake_volume(last, b'', total_size=8 * 1024)
+
+        task = Task(task_type=TaskType.EXTRACT, source_path=last)
+
+        repaired = await extract_service._repair_top_level_disguised_volumes(last, task)
+
+        clean_zip = os.path.join(temp_dir, 'RJ01571104.zip')
+        assert repaired == clean_zip
+        assert task.source_path == clean_zip
+        assert os.path.exists(clean_zip)
+        assert not os.path.exists(last)
+
+        # 元数据要留原始路径，密码库 / 归档 / 重试都还认旧名字
+        meta = task.task_metadata.get('disguised_volume_remap')
+        assert isinstance(meta, dict)
+        assert meta['source_path'] == last
+        assert {
+            os.path.basename(item['original']): os.path.basename(item['renamed'])
+            for item in meta['rename_map']
+        } == {
+            'RJ01571104.z删01': 'RJ01571104.z01',
+            'RJ01571104.z删除ip': 'RJ01571104.zip',
+        }
+
+    @pytest.mark.asyncio
+    async def test_repair_top_level_disguised_volumes_noop_on_clean_archive(
+        self, extract_service, temp_dir
+    ):
+        """干净压缩包 / 无伪装兄弟 → 不返回映射、不写 metadata、源路径不变。"""
+        clean_zip = os.path.join(temp_dir, 'RJ00000010.zip')
+        self._write_fake_volume(clean_zip, b'PK\x03\x04', total_size=8 * 1024)
+
+        task = Task(task_type=TaskType.EXTRACT, source_path=clean_zip)
+
+        repaired = await extract_service._repair_top_level_disguised_volumes(clean_zip, task)
+
+        assert repaired == clean_zip
+        assert task.source_path == clean_zip
+        assert 'disguised_volume_remap' not in (task.task_metadata or {})
+
+    @pytest.mark.asyncio
+    async def test_repair_top_level_disguised_volumes_ignores_other_base_group(
+        self, extract_service, temp_dir
+    ):
+        """源压缩包的 base 在目录里不成组、只有别的 base 是伪装组 → 一律不动别人。"""
+        a_z01 = os.path.join(temp_dir, 'RJ00000011.z删01')
+        a_last = os.path.join(temp_dir, 'RJ00000011.z删除ip')
+        self._write_fake_volume(a_z01, b'PK\x03\x04', total_size=8 * 1024)
+        self._write_fake_volume(a_last, b'', total_size=8 * 1024)
+
+        # 当前任务处理的是另一个 base 的干净单卷
+        other = os.path.join(temp_dir, 'RJ00000012.zip')
+        self._write_fake_volume(other, b'PK\x03\x04', total_size=8 * 1024)
+
+        task = Task(task_type=TaskType.EXTRACT, source_path=other)
+
+        repaired = await extract_service._repair_top_level_disguised_volumes(other, task)
+
+        assert repaired == other
+        assert 'disguised_volume_remap' not in (task.task_metadata or {})
+        # A 组伪装卷保持原样，属于 A 的任务自己处理
+        assert os.path.exists(a_z01)
+        assert os.path.exists(a_last)
+
+    @pytest.mark.asyncio
+    async def test_rollback_disguised_volume_remap_restores_original_names(
+        self, extract_service, temp_dir
+    ):
+        """回滚必须把伪装名还原，并把 source_path 指回原始路径。
+
+        用户源目录最终要看起来跟他放进来的完全一样；同时失败重试必须还能按原始
+        文件名找到文件。
+        """
+        z01 = os.path.join(temp_dir, 'RJ01571105.z删01')
+        last = os.path.join(temp_dir, 'RJ01571105.z删除ip')
+        self._write_fake_volume(z01, b'PK\x03\x04', total_size=8 * 1024)
+        self._write_fake_volume(last, b'', total_size=8 * 1024)
+
+        task = Task(task_type=TaskType.EXTRACT, source_path=last)
+        repaired = await extract_service._repair_top_level_disguised_volumes(last, task)
+        assert task.source_path == repaired
+
+        await extract_service._rollback_disguised_volume_remap(task)
+
+        assert os.path.exists(z01)
+        assert os.path.exists(last)
+        assert not os.path.exists(os.path.join(temp_dir, 'RJ01571105.zip'))
+        assert not os.path.exists(os.path.join(temp_dir, 'RJ01571105.z01'))
+        assert task.source_path == last
+        assert 'disguised_volume_remap' not in (task.task_metadata or {})
+
+    @pytest.mark.asyncio
+    async def test_rollback_disguised_volume_remap_never_overwrites_occupied_name(
+        self, extract_service, temp_dir
+    ):
+        """原名已被别的文件占用 → 跳过该条回滚，绝不覆盖。"""
+        z01 = os.path.join(temp_dir, 'RJ01571106.z删01')
+        last = os.path.join(temp_dir, 'RJ01571106.z删除ip')
+        self._write_fake_volume(z01, b'PK\x03\x04', total_size=8 * 1024)
+        self._write_fake_volume(last, b'', total_size=8 * 1024)
+
+        task = Task(task_type=TaskType.EXTRACT, source_path=last)
+        await extract_service._repair_top_level_disguised_volumes(last, task)
+
+        # 回滚前先占住原始末卷名（模拟用户在解压期间又拷了一份进来）
+        with open(last, 'wb') as f:
+            f.write(b'occupied')
+
+        await extract_service._rollback_disguised_volume_remap(task)
+
+        with open(last, 'rb') as f:
+            assert f.read() == b'occupied'
+
+    @pytest.mark.asyncio
     async def test_extract_nested_archives_repairs_disguised_zip_last_volume(
         self, extract_service, temp_dir
     ):
