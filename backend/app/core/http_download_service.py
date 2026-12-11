@@ -2968,6 +2968,60 @@ class HttpDownloadService:
             "504",
         ))
 
+    # MEGA 系（transfer.it / mega.nz）的 509 是「出口 IP 带宽配额用尽」，不是普通
+    # 网络抖动：短退避狂重试只会把重试预算烧光，最后抛一句看不懂的 509 原文。
+    # 这里给 509 单独一条「长退避 + 明确配额提示」的重试路线：最多再重试
+    # len(TRANSFERIT_QUOTA_RETRY_DELAYS) 次，间隔 60s / 180s，之后直接给出可操作
+    # 的配额提示（换代理出口 IP 或等配额窗口重置），不再浪费剩余重试次数。
+    TRANSFERIT_QUOTA_RETRY_DELAYS = (60.0, 180.0)
+
+    def _is_transferit_bandwidth_quota_error(self, exc: BaseException) -> bool:
+        """判定异常是否为 MEGA 系 509 带宽配额限流。
+
+        与普通瞬时错误的区别：509 是服务端主动拒绝（配额用尽），重试间隔必须拉到
+        分钟级才有意义；普通 5xx / 断流用短退避即可。
+
+        判定只用 ``\\b509\\b`` 词边界而不是裸子串：``1509`` / ``509abc`` / ``pack509.zip``
+        都不带词边界，不会误判；同时额外认 ``bandwidth limit`` 一类文案，
+        因为 MEGA 的 509 响应体就是 ``509 Bandwidth Limit Exceeded``。
+        """
+        text = self._sanitize_error(exc).lower()
+        if "bandwidth limit" in text or "带宽配额" in text or "带宽限制" in text:
+            return True
+        return re.search(r"\b509\b", text) is not None
+
+    def _transferit_quota_retry_delay(self, quota_attempt_index: int) -> float:
+        """第 ``quota_attempt_index`` 次（0 起）配额重试前的等待秒数。"""
+        delays = self.TRANSFERIT_QUOTA_RETRY_DELAYS
+        if not delays:
+            return 0.0
+        if quota_attempt_index < len(delays):
+            return float(delays[quota_attempt_index])
+        return float(delays[-1])
+
+    async def _transferit_quota_sleep(self, seconds: float, task=None) -> None:
+        """长退避等待，按 30 秒切片以便及时响应任务取消 / 暂停。"""
+        remaining = max(0.0, float(seconds or 0))
+        while remaining > 0:
+            chunk = min(30.0, remaining)
+            await asyncio.sleep(chunk)
+            remaining -= chunk
+            if task is None:
+                continue
+            if task.is_cancelled():
+                raise asyncio.CancelledError()
+            await task.wait_if_paused()
+
+    def _transferit_quota_error(self, exc: Optional[BaseException], attempts: int) -> HttpDownloadError:
+        """把 509 翻译成用户能据此操作的解释，而不是丢一句原始 HTTP 文案。"""
+        reason = self._sanitize_error(exc) if exc is not None else "509"
+        return HttpDownloadError(
+            f"Transfer.it / MEGA 带宽配额已用尽（HTTP 509），长退避重试 {attempts} 次仍失败。"
+            f"这不是链接失效或提取码错误：MEGA 按出口 IP 计算带宽配额，配额耗尽后需要"
+            f"换一个出口 IP 或等配额窗口重置。可在设置页给 Transfer.it 配置代理节点后重试，"
+            f"或稍后再试。原始错误: {reason}"
+        )
+
     def _transferit_password_state(self, exc: BaseException, *, password_supplied: bool) -> str:
         """判定 Transfer.it 报错是否属于「密码」类问题。
 
@@ -6713,6 +6767,8 @@ class HttpDownloadService:
                     if inspect.isawaitable(result):
                         await result
 
+        quota_retry_count = len(self.TRANSFERIT_QUOTA_RETRY_DELAYS)
+        quota_attempts = 0
         for attempt in range(retry_count):
             abort_event.clear()
             if task:
@@ -6720,6 +6776,7 @@ class HttpDownloadService:
                 if task.is_cancelled():
                     raise asyncio.CancelledError()
             try:
+                # 509 按出口 IP 计配额，换出口（走代理 ↔ 直连）才可能绕开。
                 download_proxy = proxy if not proxy or attempt % 2 == 0 else None
                 worker = asyncio.create_task(asyncio.to_thread(run_download_once, download_proxy))
                 watcher = asyncio.create_task(drain_progress(worker))
@@ -6739,21 +6796,42 @@ class HttpDownloadService:
                 last_error = exc
             except Exception as exc:
                 last_error = exc
+                quota_limited = self._is_transferit_bandwidth_quota_error(exc)
                 logger.warning(
-                    "Transfer.it 下载第 %d/%d 次失败 route=%s error=%s",
+                    "Transfer.it 下载第 %d/%d 次失败 route=%s quota=%s error=%s",
                     attempt + 1,
                     retry_count,
                     "proxy" if download_proxy else "direct",
+                    "yes" if quota_limited else "no",
                     self._sanitize_error(exc),
                 )
                 if not self._is_transferit_transient_error(exc):
                     raise
+                if quota_limited:
+                    # 配额限流改用分钟级退避（普通瞬时错误仍是短退避），且限流重试
+                    # 有自己的次数上限。下面任一条件成立就立刻抛可操作的配额提示：
+                    # 配额预算用完，或循环已经没剩任何尝试次数——后者必须判在这里，
+                    # 否则最后一次尝试会先白睡 60s 才退出循环。
+                    if quota_attempts >= quota_retry_count or attempt >= retry_count - 1:
+                        raise self._transferit_quota_error(exc, quota_attempts) from exc
+                    delay = self._transferit_quota_retry_delay(quota_attempts)
+                    quota_attempts += 1
+                    logger.warning(
+                        "Transfer.it 命中 MEGA 带宽配额限流（509），第 %d/%d 次长退避 %.0fs 后重试",
+                        quota_attempts,
+                        quota_retry_count,
+                        delay,
+                    )
+                    await self._transferit_quota_sleep(delay, task=task)
+                    continue
             if attempt < retry_count - 1:
                 if retry_wait:
                     await asyncio.sleep(retry_wait)
                 else:
                     await asyncio.sleep(1.5 * (attempt + 1))
         else:
+            if last_error is not None and self._is_transferit_bandwidth_quota_error(last_error):
+                raise self._transferit_quota_error(last_error, quota_attempts) from last_error
             last_reason = self._sanitize_error(last_error) if last_error else "未知错误"
             raise HttpDownloadError(
                 f"Transfer.it 下载重试 {retry_count} 次仍失败: {last_reason}"

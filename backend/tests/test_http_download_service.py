@@ -5837,6 +5837,302 @@ async def test_download_transferit_item_preserves_last_retry_error(monkeypatch, 
         })
 
 
+class _QuotaFakeApi:
+    """Transfer.it API 桩：单个文件、24 字节，供 509 配额限流用例复用。"""
+
+    def fetch_transfer(self, _xh, password=None):
+        return ([{
+            "h": "node-a",
+            "p": "",
+            "t": 0,
+            "a": {"n": "pack.zip"},
+            "s": 24,
+            "k": [0, 0, 0, 0, 0, 0, 0, 0],
+        }], "pw-token")
+
+    def get_download_url(self, _xh, _handle, pw_token=None):
+        return {"g": "https://mega.example/download", "s": 24}
+
+
+class _QuotaFakeNode:
+    def __init__(self, handle, parent, name, size, key):
+        self.handle = handle
+        self.parent = parent
+        self.name = name
+        self.size = size
+        self.key = key
+        self.is_file = True
+        self.is_folder = False
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(
+            data["h"],
+            data.get("p") or "",
+            data.get("a", {}).get("n") or data["h"],
+            data.get("s") or 0,
+            data.get("k") or [0, 0, 0, 0, 0, 0],
+        )
+
+
+class _QuotaFakeTransferit:
+    def __init__(self, api=None):
+        self.api = api or _QuotaFakeApi()
+
+
+class _QuotaIdentityCipher:
+    def decrypt(self, chunk):
+        return chunk
+
+
+class _QuotaFakeAES:
+    MODE_CTR = object()
+
+    @staticmethod
+    def new(*args, **kwargs):
+        return _QuotaIdentityCipher()
+
+
+class _QuotaFakeResponse:
+    def __init__(self, status_code, headers=None, chunks=()):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self._chunks = list(chunks)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def iter_bytes(self, _size):
+        for chunk in self._chunks:
+            yield chunk
+
+    def close(self):
+        return None
+
+
+def _install_transferit_api_fakes(monkeypatch, service, responses):
+    """装好 Transfer.it API 下载路径所需的假模块。
+
+    ``responses`` 按调用顺序消费；用尽后重复最后一个。
+    返回 ``{"proxies": [...], "headers": [...], "sleeps": [...]}``，
+    其中 ``sleeps`` 记录所有 ``asyncio.sleep`` 的秒数（长退避会被切成 30s 片）。
+    """
+    state = {"index": 0}
+    record = {"proxies": [], "headers": [], "sleeps": []}
+
+    def fake_stream(method, url, **kwargs):
+        assert method == "GET"
+        assert url == "https://mega.example/download"
+        record["proxies"].append(kwargs.get("proxy"))
+        record["headers"].append(kwargs.get("headers") or {})
+        index = min(state["index"], len(responses) - 1)
+        state["index"] += 1
+        return responses[index]
+
+    async def fake_sleep(seconds, *_args, **_kwargs):
+        record["sleeps"].append(float(seconds))
+        return None
+
+    transferit_module = types.ModuleType("transferit")
+    transferit_module.Transferit = _QuotaFakeTransferit
+    transferit_module.MegaAPI = type("MegaAPI", (), {"parse_xh": staticmethod(lambda _url: "xh")})
+    monkeypatch.setitem(sys.modules, "transferit", transferit_module)
+
+    crypto_module = types.ModuleType("transferit._crypto")
+    crypto_module.a32_to_bytes = lambda _value: b"\x00" * 8
+    crypto_module.attr_key = lambda _value: b"\x00" * 16
+    monkeypatch.setitem(sys.modules, "transferit._crypto", crypto_module)
+
+    download_module = types.ModuleType("transferit._download")
+    download_module.compute_folder_paths = lambda *_args: {}
+    monkeypatch.setitem(sys.modules, "transferit._download", download_module)
+
+    models_module = types.ModuleType("transferit._models")
+    models_module.TransferNode = _QuotaFakeNode
+    monkeypatch.setitem(sys.modules, "transferit._models", models_module)
+
+    cipher_module = types.ModuleType("Cryptodome.Cipher")
+    cipher_module.AES = _QuotaFakeAES
+    monkeypatch.setitem(sys.modules, "Cryptodome.Cipher", cipher_module)
+
+    counter_module = types.ModuleType("Cryptodome.Util.Counter")
+    counter_module.new = lambda *args, **kwargs: {}
+    monkeypatch.setitem(sys.modules, "Cryptodome.Util.Counter", counter_module)
+
+    util_module = types.ModuleType("Cryptodome.Util")
+    util_module.Counter = counter_module
+    monkeypatch.setitem(sys.modules, "Cryptodome.Util", util_module)
+
+    monkeypatch.setattr(service, "_transferit_api_client", lambda: _QuotaFakeTransferit())
+    monkeypatch.setattr("app.core.http_download_service.httpx.stream", fake_stream)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    return record
+
+
+def test_is_transferit_bandwidth_quota_error_requires_real_509():
+    """``\\b509\\b`` 词边界：只有真正的 509 才算配额限流，避免误判白等几分钟。"""
+    service = HttpDownloadService()
+
+    assert service._is_transferit_bandwidth_quota_error(RuntimeError("HTTP 509")) is True
+    assert service._is_transferit_bandwidth_quota_error(
+        RuntimeError("509 Bandwidth Limit Exceeded")
+    ) is True
+    assert service._is_transferit_bandwidth_quota_error(
+        RuntimeError("MEGA 带宽配额已用尽")
+    ) is True
+
+    # 数字粘连 / 文件名里的 509 不是词边界，不能当限流。
+    assert service._is_transferit_bandwidth_quota_error(RuntimeError("HTTP 1509")) is False
+    assert service._is_transferit_bandwidth_quota_error(RuntimeError("pack509.zip 404")) is False
+    assert service._is_transferit_bandwidth_quota_error(RuntimeError("HTTP 503")) is False
+
+
+@pytest.mark.asyncio
+async def test_transferit_509_uses_minute_level_backoff_and_actionable_error(monkeypatch, tmp_path):
+    """509 必须走分钟级退避 + 可操作的配额提示，且每次尝试换出口。
+
+    反向对照见 ``test_transferit_non_quota_transient_error_keeps_short_backoff``：
+    普通瞬时错误仍是 1.5s 递增短退避 + 通用文案，两条路径必须可区分。
+    """
+    bind_config(
+        monkeypatch,
+        tmp_path,
+        retry_count=3,
+        retry_wait_seconds=0,
+        proxy_url="http://proxy.test:7890",
+    )
+    service = HttpDownloadService()
+    target_dir = tmp_path / "downloads"
+    target_dir.mkdir()
+
+    record = _install_transferit_api_fakes(
+        monkeypatch,
+        service,
+        [_QuotaFakeResponse(509)],
+    )
+
+    with pytest.raises(HttpDownloadError) as excinfo:
+        await service._download_transferit_item({
+            "original_url": "https://transfer.it/t/iVqeTDhlyRbA",
+            "filename": "pack.zip",
+            "target_dir": str(target_dir),
+            "final_path": str(target_dir / "pack.zip"),
+            "relative_path": "pack.zip",
+            "size_bytes": 24,
+        })
+
+    message = str(excinfo.value)
+    # 关键：给的是能据此操作的解释，而不是丢一句 "HTTP 509"。
+    assert "带宽配额已用尽" in message
+    assert "509" in message
+    assert "代理" in message
+    assert "重试 3 次仍失败" not in message
+
+    # 退避总量 = 60 + 180，且被切成 30s 片（便于期间响应取消 / 暂停）。
+    # 第三次是最后一次尝试，必须直接抛错而不是再白睡 60s。
+    assert record["sleeps"] == [30.0] * 8
+    assert sum(record["sleeps"]) == 240.0
+
+    # 每次尝试都换出口：proxy → direct → proxy。
+    assert record["proxies"] == ["http://proxy.test:7890", None, "http://proxy.test:7890"]
+
+
+@pytest.mark.asyncio
+async def test_transferit_509_on_last_attempt_does_not_waste_a_quota_sleep(monkeypatch, tmp_path):
+    """509 落在最后一次尝试时不许再睡一轮长退避（那是白等）。"""
+    bind_config(monkeypatch, tmp_path, retry_count=1, retry_wait_seconds=0)
+    service = HttpDownloadService()
+    target_dir = tmp_path / "downloads"
+    target_dir.mkdir()
+
+    record = _install_transferit_api_fakes(monkeypatch, service, [_QuotaFakeResponse(509)])
+
+    with pytest.raises(HttpDownloadError) as excinfo:
+        await service._download_transferit_item({
+            "original_url": "https://transfer.it/t/iVqeTDhlyRbA",
+            "filename": "pack.zip",
+            "target_dir": str(target_dir),
+            "final_path": str(target_dir / "pack.zip"),
+            "relative_path": "pack.zip",
+            "size_bytes": 24,
+        })
+
+    assert "带宽配额已用尽" in str(excinfo.value)
+    assert record["sleeps"] == []
+
+
+@pytest.mark.asyncio
+async def test_transferit_509_retry_recovers_into_completed_download(monkeypatch, tmp_path):
+    """配额窗口内长退避后恢复时要正常完成，不能被限流分支误判成失败。"""
+    bind_config(monkeypatch, tmp_path, retry_count=3, retry_wait_seconds=0)
+    service = HttpDownloadService()
+    target_dir = tmp_path / "downloads"
+    target_dir.mkdir()
+
+    record = _install_transferit_api_fakes(
+        monkeypatch,
+        service,
+        [
+            _QuotaFakeResponse(509),
+            _QuotaFakeResponse(509),
+            _QuotaFakeResponse(200, {"content-length": "24"}, [b"abcdefghijklmnopqrstuvwx"]),
+        ],
+    )
+
+    row = await service._download_transferit_item({
+        "original_url": "https://transfer.it/t/iVqeTDhlyRbA",
+        "filename": "pack.zip",
+        "target_dir": str(target_dir),
+        "final_path": str(target_dir / "pack.zip"),
+        "relative_path": "pack.zip",
+        "size_bytes": 24,
+    })
+
+    assert row["status"] == "completed"
+    assert row["downloaded"] == 24
+    assert (target_dir / "pack.zip").read_bytes() == b"abcdefghijklmnopqrstuvwx"
+    assert sum(record["sleeps"]) == 240.0
+
+
+@pytest.mark.asyncio
+async def test_transferit_non_quota_transient_error_keeps_short_backoff(monkeypatch, tmp_path):
+    """非 509 的瞬时错误必须保持短退避和通用文案（反证 509 分支是专用的）。"""
+    bind_config(monkeypatch, tmp_path, retry_count=3, retry_wait_seconds=1)
+    service = HttpDownloadService()
+    target_dir = tmp_path / "downloads"
+    target_dir.mkdir()
+
+    record = _install_transferit_api_fakes(
+        monkeypatch,
+        service,
+        [_QuotaFakeResponse(503)],
+    )
+
+    with pytest.raises(HttpDownloadError) as excinfo:
+        await service._download_transferit_item({
+            "original_url": "https://transfer.it/t/iVqeTDhlyRbA",
+            "filename": "pack.zip",
+            "target_dir": str(target_dir),
+            "final_path": str(target_dir / "pack.zip"),
+            "relative_path": "pack.zip",
+            "size_bytes": 24,
+        })
+
+    message = str(excinfo.value)
+    assert "重试 3 次仍失败" in message
+    assert "带宽配额" not in message
+    # 短退避：沿用配置的 retry_wait_seconds（此处 1s），不是 30s 长退避片。
+    assert record["sleeps"] == [1.0, 1.0]
+    assert 30.0 not in record["sleeps"]
+
+
 @pytest.mark.asyncio
 async def test_cleanup_completed_pikpak_transfer_items_deletes_failed_materialized_rows(monkeypatch, tmp_path):
     bind_config(
