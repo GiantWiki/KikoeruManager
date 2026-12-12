@@ -5917,12 +5917,15 @@ class _QuotaFakeResponse:
         return None
 
 
-def _install_transferit_api_fakes(monkeypatch, service, responses):
+def _install_transferit_api_fakes(monkeypatch, service, responses, on_sleep=None):
     """装好 Transfer.it API 下载路径所需的假模块。
 
     ``responses`` 按调用顺序消费；用尽后重复最后一个。
     返回 ``{"proxies": [...], "headers": [...], "sleeps": [...]}``，
     其中 ``sleeps`` 记录所有 ``asyncio.sleep`` 的秒数（长退避会被切成 30s 片）。
+
+    ``on_sleep(sleep_count, record)`` 可选：每次 ``asyncio.sleep`` 被调用时触发，
+    用于模拟「用户在长退避期间改了代理配置」这类运行态变化。
     """
     state = {"index": 0}
     record = {"proxies": [], "headers": [], "sleeps": []}
@@ -5938,6 +5941,8 @@ def _install_transferit_api_fakes(monkeypatch, service, responses):
 
     async def fake_sleep(seconds, *_args, **_kwargs):
         record["sleeps"].append(float(seconds))
+        if on_sleep is not None:
+            on_sleep(len(record["sleeps"]), record)
         return None
 
     transferit_module = types.ModuleType("transferit")
@@ -5996,7 +6001,7 @@ def test_is_transferit_bandwidth_quota_error_requires_real_509():
 
 @pytest.mark.asyncio
 async def test_transferit_509_uses_minute_level_backoff_and_actionable_error(monkeypatch, tmp_path):
-    """509 必须走分钟级退避 + 可操作的配额提示，且每次尝试换出口。
+    """509 必须走分钟级退避 + 可操作的配额提示，每次尝试都重读当前代理配置。
 
     反向对照见 ``test_transferit_non_quota_transient_error_keeps_short_backoff``：
     普通瞬时错误仍是 1.5s 递增短退避 + 通用文案，两条路径必须可区分。
@@ -6040,8 +6045,8 @@ async def test_transferit_509_uses_minute_level_backoff_and_actionable_error(mon
     assert record["sleeps"] == [30.0] * 8
     assert sum(record["sleeps"]) == 240.0
 
-    # 每次尝试都换出口：proxy → direct → proxy。
-    assert record["proxies"] == ["http://proxy.test:7890", None, "http://proxy.test:7890"]
+    # 每次尝试都用当前配置的代理；不再在代理↔直连间无意义地交替（直连会回到被限流出口）。
+    assert record["proxies"] == ["http://proxy.test:7890"] * 3
 
 
 @pytest.mark.asyncio
@@ -6099,6 +6104,62 @@ async def test_transferit_509_retry_recovers_into_completed_download(monkeypatch
     assert row["downloaded"] == 24
     assert (target_dir / "pack.zip").read_bytes() == b"abcdefghijklmnopqrstuvwx"
     assert sum(record["sleeps"]) == 240.0
+
+
+@pytest.mark.asyncio
+async def test_transferit_509_retry_picks_up_proxy_changed_during_backoff(monkeypatch, tmp_path):
+    """用户在 509 长退避期间换代理节点，下一次重试必须立即用新节点。
+
+    回归场景：任务启动时读到的代理快照会在整个退避重试周期里被复用，用户在设置页
+    换节点后当前任务无感知，于是「换多个节点也不行」。修复后每次尝试都重读配置。
+    """
+    cfg = bind_config(
+        monkeypatch,
+        tmp_path,
+        retry_count=3,
+        retry_wait_seconds=0,
+        proxy_url="http://old-node.test:7890",
+    )
+    service = HttpDownloadService()
+    target_dir = tmp_path / "downloads"
+    target_dir.mkdir()
+
+    switched = {"done": False}
+
+    def on_sleep(sleep_count, _record):
+        # 第一次 509 后的第一段退避里，用户换到新出口节点。
+        if sleep_count == 1 and not switched["done"]:
+            cfg.http_downloader.proxy_url = "http://new-node.test:7891"
+            switched["done"] = True
+
+    record = _install_transferit_api_fakes(
+        monkeypatch,
+        service,
+        [
+            _QuotaFakeResponse(509),
+            _QuotaFakeResponse(509),
+            _QuotaFakeResponse(200, {"content-length": "24"}, [b"abcdefghijklmnopqrstuvwx"]),
+        ],
+        on_sleep=on_sleep,
+    )
+
+    row = await service._download_transferit_item({
+        "original_url": "https://transfer.it/t/iVqeTDhlyRbA",
+        "filename": "pack.zip",
+        "target_dir": str(target_dir),
+        "final_path": str(target_dir / "pack.zip"),
+        "relative_path": "pack.zip",
+        "size_bytes": 24,
+    })
+
+    assert switched["done"] is True
+    assert row["status"] == "completed"
+    # 第一次用旧节点；退避期间换节点后，第二、三次都用新节点。
+    assert record["proxies"] == [
+        "http://old-node.test:7890",
+        "http://new-node.test:7891",
+        "http://new-node.test:7891",
+    ]
 
 
 @pytest.mark.asyncio

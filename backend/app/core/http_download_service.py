@@ -3018,8 +3018,10 @@ class HttpDownloadService:
         return HttpDownloadError(
             f"Transfer.it / MEGA 带宽配额已用尽（HTTP 509），长退避重试 {attempts} 次仍失败。"
             f"这不是链接失效或提取码错误：MEGA 按出口 IP 计算带宽配额，配额耗尽后需要"
-            f"换一个出口 IP 或等配额窗口重置。可在设置页给 Transfer.it 配置代理节点后重试，"
-            f"或稍后再试。原始错误: {reason}"
+            f"换一个真正的不同出口 IP，或等配额窗口重置。每次重试前都会重新读取代理配置："
+            f"你可以在长退避期间到设置页更换 Transfer.it 代理节点，下一次重试会立即按新节点发起。"
+            f"注意同一代理服务的不同节点可能共用出口 IP，换节点未必有效；若换节点后仍失败，"
+            f"通常是该下载链接的配额尚未恢复，请稍后再试。原始错误: {reason}"
         )
 
     def _transferit_password_state(self, exc: BaseException, *, password_supplied: bool) -> str:
@@ -6523,7 +6525,6 @@ class HttpDownloadService:
         retry_count = max(1, int(getattr(cfg, "retry_count", 5) or 5))
         retry_wait = max(0, int(getattr(cfg, "retry_wait_seconds", 5) or 5))
         stall_timeout = max(read_timeout * 2, 120)
-        proxy = self._proxy_url("transferit") or None
 
         progress_queue: asyncio.Queue = asyncio.Queue()
         abort_event = threading.Event()
@@ -6776,8 +6777,11 @@ class HttpDownloadService:
                 if task.is_cancelled():
                     raise asyncio.CancelledError()
             try:
-                # 509 按出口 IP 计配额，换出口（走代理 ↔ 直连）才可能绕开。
-                download_proxy = proxy if not proxy or attempt % 2 == 0 else None
+                # 509 按出口 IP 计配额，唯一的绕开办法是换出口 IP。代理配置可能在
+                # 长退避期间被用户在设置页改掉（换节点），所以每次尝试都重新读取，
+                # 不能用任务启动时的快照；也不再在「代理 ↔ 直连」间无意义地交替
+                # ——直连会回到同一条被限流的出口白耗一次配额重试。
+                download_proxy = self._proxy_url("transferit") or None
                 worker = asyncio.create_task(asyncio.to_thread(run_download_once, download_proxy))
                 watcher = asyncio.create_task(drain_progress(worker))
                 try:
