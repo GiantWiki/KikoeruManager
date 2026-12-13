@@ -45,6 +45,7 @@ from ..core.archive_volume_utils import (
     DISGUISE_WORDS_PATTERN,
     clean_disguised_suffix,
     clean_disguised_zip_volume_target,
+    disguised_zip_volume_role,
     get_archive_total_size,
     is_disguised_volume_suffix,
 )
@@ -5550,35 +5551,35 @@ class ExtractService:
                 压缩包的 base 名，避免顺带改名同目录下**其它任务**的分卷组；嵌套
                 目录扫描保持 ``None``（整目录处理）。
         """
+        # 慢盘上逐项查文件类型会阻塞整个 HTTP 服务。在线程内先按卷名筛选，
+        # 只对可能参与修复的文件读属性；标准数字卷仍按原来的规则忽略大小写。
+        def collect_candidates():
+            targets: Dict[str, Dict[str, str]] = {}
+            numbered = []
+            clean_pattern = re.compile(
+                rf'{re.escape(only_base) if only_base is not None else "[^.]+"}\.z\d{{2}}', re.IGNORECASE
+            )
+            for entry in os.listdir(directory):
+                if clean_pattern.fullmatch(entry):
+                    if os.path.isfile(os.path.join(directory, entry)):
+                        numbered.append(entry)
+                    continue
+                if only_base is not None and not entry.startswith(only_base + '.'):
+                    continue
+                role = disguised_zip_volume_role(entry)
+                if role and os.path.isfile(os.path.join(directory, entry)):
+                    base, target = role
+                    targets.setdefault(base, {})[target] = entry
+            return targets, numbered
+
         rename_map: Dict[str, str] = {}
         try:
-            entries = [
-                entry for entry in os.listdir(directory)
-                if os.path.isfile(os.path.join(directory, entry))
-            ]
+            targets_by_base, entries = await asyncio.to_thread(collect_candidates)
         except OSError as exc:
             logger.warning("[伪装卷修复] 列出目录失败: %s, %s", directory, exc)
             return rename_map
 
-        # 1. 按 base 分组收集「伪装后缀 → 目标后缀」，只留能裁决成 zip / zNN 的
-        targets_by_base: Dict[str, Dict[str, str]] = {}
-        for filename in entries:
-            if '.' not in filename:
-                continue
-            base_name, suffix = filename.split('.', 1)
-            # base 太短时 ``X.zip`` 这类通用名容易误伤同目录无关文件，直接放过
-            if len(base_name) < 3:
-                continue
-            if only_base is not None and base_name != only_base:
-                continue
-            if not self._is_disguised_volume_suffix(suffix):
-                continue
-            target_suffix = self._clean_disguised_zip_volume_target(suffix)
-            if not target_suffix:
-                continue
-            targets_by_base.setdefault(base_name, {})[target_suffix] = filename
-
-        # 2. 只处理「末卷被伪装」的组：组内必须出现 zip 目标
+        # 只处理「末卷被伪装」的组：组内必须出现 zip 目标
         for base_name, targets in targets_by_base.items():
             if 'zip' not in targets:
                 logger.debug(
@@ -5588,7 +5589,7 @@ class ExtractService:
 
             base_prefix = re.escape(base_name)
             clean_main_volume = os.path.join(directory, f"{base_name}.zip")
-            if os.path.exists(clean_main_volume):
+            if await asyncio.to_thread(os.path.exists, clean_main_volume):
                 # 末卷本来就干净，说明这些伪装文件不是这个分卷组的末卷，
                 # 改名反而会把无关文件塞进组里，整组跳过。
                 logger.debug(
@@ -5610,7 +5611,7 @@ class ExtractService:
                 old_path = os.path.join(directory, filename)
                 new_name = f"{base_name}.{target_suffix}"
                 new_path = os.path.join(directory, new_name)
-                if os.path.exists(new_path):
+                if await asyncio.to_thread(os.path.exists, new_path):
                     logger.warning(
                         "[伪装卷修复] 目标已存在，跳过: %s → %s", filename, new_name
                     )
@@ -5664,13 +5665,15 @@ class ExtractService:
             改名后应当继续使用的压缩包路径（源文件本身被改名时是新路径，否则原样返回）。
         """
         directory = os.path.dirname(archive_path)
-        if not directory or not os.path.isdir(directory):
+        if not directory:
             return archive_path
 
         filename = os.path.basename(archive_path)
-        if '.' not in filename:
+        # 标准 .zip 已有末卷，其他格式也不需要这次扫描。保留标准数字卷
+        # 配伪装末卷的混合组，以及源文件本身就是伪装卷的情况。
+        base_name, _, suffix = filename.partition('.')
+        if not re.fullmatch(r'z\d{2}', suffix, re.IGNORECASE) and not disguised_zip_volume_role(filename):
             return archive_path
-        base_name = filename.split('.', 1)[0]
         if len(base_name) < 3:
             # 与 ``_repair_disguised_volume_names`` 的守卫保持一致：base 太短时
             # ``X.zip`` 这类通用名容易误伤同目录无关文件。
@@ -10616,6 +10619,10 @@ class ExtractService:
         if not self.config.extract.verify_after_extract:
             return True
 
+        # 扫盘之外，清单采样、逐项转码和路径比对也可能长时间占用主循环。
+        return await asyncio.to_thread(self._verify_extraction_sync, archive_info, output_path)
+
+    def _verify_extraction_sync(self, archive_info: ArchiveInfo, output_path: str) -> bool:
         if not archive_info.file_list:
             logger.warning("压缩包预读清单为空，跳过完整性验证: %s", archive_info.path)
             return True
@@ -10692,7 +10699,7 @@ class ExtractService:
                     continue
             return actual
 
-        actual_files = await asyncio.to_thread(_scan_actual_files)
+        actual_files = _scan_actual_files()
 
         # 反向 mojibake 修复：把磁盘上的 actual 路径也跑一遍反解，
         # 建立修复后路径 → 原始 actual 键的反向映射，
@@ -10705,7 +10712,7 @@ class ExtractService:
                     inv[repaired] = actual_path
             return inv
 
-        inverse_actual_lookup = await asyncio.to_thread(_build_inverse_lookup, actual_files)
+        inverse_actual_lookup = _build_inverse_lookup(actual_files)
 
         critical_zero_byte_files: List[Dict] = []  # expected.size > 0 但 actual.size == 0
 

@@ -7,6 +7,7 @@ import asyncio
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 import struct
@@ -5260,6 +5261,43 @@ Encrypted = +
         assert repaired == clean_zip
         assert task.source_path == clean_zip
         assert 'disguised_volume_remap' not in (task.task_metadata or {})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('suffix', ['zip', '7z', 'rar', 'part1.rar'])
+    async def test_plain_archive_skips_disguised_zip_scan(self, extract_service, temp_dir, suffix):
+        """普通压缩包不应为伪装末卷修复枚举输入目录。"""
+        path = os.path.join(temp_dir, f'RJ00000010.{suffix}')
+        self._write_fake_volume(path, b'', total_size=2048)
+        task = Task(task_type=TaskType.EXTRACT, source_path=path)
+        with patch.object(os, 'listdir', wraps=os.listdir) as listing:
+            assert await extract_service._repair_top_level_disguised_volumes(path, task) == path
+        listing.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_disguised_zip_scan_off_loop_and_scoped(self, extract_service, temp_dir):
+        """标准首卷配伪装末卷仍可修复，读目录不占用主循环、不逐个探测无关文件。"""
+        first = os.path.join(temp_dir, 'RJ00000010.Z01')
+        last = os.path.join(temp_dir, 'RJ00000010.z删除ip')
+        for path in (first, last, os.path.join(temp_dir, 'other.z删除ip')):
+            self._write_fake_volume(path, b'', total_size=2048)
+        task = Task(task_type=TaskType.EXTRACT, source_path=first)
+        main_thread = threading.get_ident()
+        scan_threads = []
+        listdir = os.listdir
+
+        def record_listing(directory):
+            scan_threads.append(threading.get_ident())
+            return listdir(directory)
+
+        with patch.object(os, 'listdir', record_listing), patch.object(
+            os.path, 'isfile', wraps=os.path.isfile
+        ) as probe:
+            assert await extract_service._repair_top_level_disguised_volumes(first, task) == first
+        assert scan_threads and main_thread not in scan_threads
+        assert all(os.path.basename(call.args[0]) != 'other.z删除ip' for call in probe.call_args_list)
+        assert os.path.isfile(os.path.join(temp_dir, 'RJ00000010.zip'))
+        await extract_service._rollback_disguised_volume_remap(task)
+        assert os.path.isfile(last)
 
     @pytest.mark.asyncio
     async def test_repair_top_level_disguised_volumes_ignores_other_base_group(
