@@ -6464,7 +6464,8 @@ class CircleCompletionService:
         reverse_match_count = 0
         from .library_manager import get_library_manager
 
-        index_hits = get_library_manager().find_rj_in_ready_index(
+        index_hits = await asyncio.to_thread(
+            get_library_manager().find_rj_in_ready_index,
             [normalized_rj, canonical],
             library_ids=[library_id] if library_id else None,
         )

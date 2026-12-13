@@ -2115,8 +2115,18 @@ class LibraryIndexService:
         旧快照此时仍然可以安全服务浏览 / 搜索。读路径如果只认 ready，
         重建期间会退回 FileStation walk，反而打爆群晖。
         """
-        status = self.get_status(library_id)
+        # 这里只判断能否读旧快照。显式恢复会重算统计并等待索引写预算，
+        # 不能在查重、搜索等读路径触发，尤其是重建正占用写预算时。
+        status = self.get_status_readonly(library_id)
         if not status or status.status not in {'ready', 'syncing'}:
+            return False
+        # 保留中断首次同步会被恢复为 error 的判定，不能把半成品当成完整快照。
+        if (
+            status.status == 'syncing'
+            and int(getattr(status, 'last_full_scan_at', 0) or 0) <= 0
+            and self._syncing_status_is_stale(status)
+            and not self._has_running_rebuild_task(library_id)
+        ):
             return False
         return self._store_has_library_entries(library_id)
 

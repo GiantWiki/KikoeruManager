@@ -44,7 +44,9 @@ class SmartClassifier:
         logger.info(f"[预检] 开始检查RJ号 {rjcode} 是否已存在或正在处理")
         
         # 1. 检查是否已有其他任务正在处理这个RJ号
-        if engine and engine.is_rjcode_processing(rjcode):
+        def already_processing():
+            if not engine or not engine.is_rjcode_processing(rjcode):
+                return False
             logger.warning(f"[预检] RJ号 {rjcode} 正在被其他任务处理中，当前任务将等待")
             # 添加到问题作品表，标记为等待状态
             self._add_to_conflict_works(
@@ -57,11 +59,15 @@ class SmartClassifier:
                 status='PENDING'
             )
             return True
+
+        if already_processing():
+            return True
         
         # 2. 只走 ready 库存索引。Kikoeru 只是播放这份库存的服务，不再作为拥有态
         # 查重源；索引未 ready / 未命中时直接继续，不主动扫盘、不请求群晖。
         local_result = await self._check_library_index_before_extract(rjcode, task)
-        if local_result:
+        # 等待索引期间其他任务可能先取得同号作品；复查到标记之间不再 await。
+        if local_result or already_processing():
             return True
         
         # 3. 标记RJ号正在处理（防止其他任务同时处理）
@@ -98,7 +104,9 @@ class SmartClassifier:
             return False
 
         try:
-            direct_hits = manager.find_rj_in_ready_index([normalized_rj], library_ids=dedup_library_ids)
+            direct_hits = await asyncio.to_thread(
+                manager.find_rj_in_ready_index, [normalized_rj], library_ids=dedup_library_ids,
+            )
         except Exception:
             logger.warning("[预检] ready 库存索引查重失败 rj=%s", normalized_rj, exc_info=True)
             direct_hits = {}
@@ -144,7 +152,9 @@ class SmartClassifier:
         ]
 
         try:
-            linked_hits = manager.find_rj_in_ready_index(related_rjcodes, library_ids=dedup_library_ids)
+            linked_hits = await asyncio.to_thread(
+                manager.find_rj_in_ready_index, related_rjcodes, library_ids=dedup_library_ids,
+            )
         except Exception:
             logger.warning("[预检] ready 库存索引关联查重失败 rj=%s related=%s", normalized_rj, related_rjcodes, exc_info=True)
             linked_hits = {}
