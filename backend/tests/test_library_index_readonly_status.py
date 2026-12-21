@@ -119,6 +119,86 @@ def test_inventory_token_survives_upsert_failure_and_explicit_startup_recovery_s
     assert store.get_status(library_id).status == "error"
 
 
+def test_get_status_and_list_all_never_write_interrupted_syncing(db_engine, monkeypatch):
+    """请求读路径不能把列表/状态查询变成等待索引写预算的写操作。"""
+    library_id = "readonly-status-list"
+    store, session_factory = _seed_interrupted_status(db_engine, library_id)
+    service = LibraryIndexService(store=store)
+    upsert_spy = Mock(side_effect=AssertionError("读路径不应写回索引状态"))
+    monkeypatch.setattr(store, "upsert_status", upsert_spy)
+
+    try:
+        single = service.get_status(library_id)
+        all_statuses = service.list_all_status()
+        ready = service.is_ready(library_id)
+
+        assert single is not None and single.status == "syncing"
+        assert any(item.library_id == library_id and item.status == "syncing" for item in all_statuses)
+        assert ready is False
+        upsert_spy.assert_not_called()
+        # 状态仍原样留给启动/显式恢复入口去修。
+        assert store.get_status(library_id).status == "syncing"
+    finally:
+        with session_factory() as db:
+            db.query(LibraryIndexStatus).filter(
+                LibraryIndexStatus.library_id == library_id,
+            ).delete(synchronize_session=False)
+            db.commit()
+
+
+def test_explicit_normalization_keeps_live_generation_build(db_engine, monkeypatch):
+    """活着的 generation 重建即使 status.updated_at 很旧也不能被当成中断。"""
+    library_id = "live-generation-rebuild"
+    store, session_factory = _seed_interrupted_status(db_engine, library_id)
+    with session_factory() as db:
+        row = db.query(LibraryIndexStatus).filter(
+            LibraryIndexStatus.library_id == library_id,
+        ).one()
+        row.building_generation = 59
+        db.commit()
+
+    service = LibraryIndexService(store=store)
+    upsert_spy = Mock(side_effect=AssertionError("活重建不应被显式恢复写成 ready/error"))
+    monkeypatch.setattr(store, "upsert_status", upsert_spy)
+
+    try:
+        status = service.normalize_interrupted_syncing_status(library_id)
+        normalized = service.normalize_all_interrupted_syncing_statuses()
+
+        assert status is not None and status.status == "syncing"
+        assert status.building_generation == 59
+        assert any(item.library_id == library_id and item.status == "syncing" for item in normalized)
+        upsert_spy.assert_not_called()
+    finally:
+        with session_factory() as db:
+            db.query(LibraryIndexStatus).filter(
+                LibraryIndexStatus.library_id == library_id,
+            ).delete(synchronize_session=False)
+            db.commit()
+
+
+def test_explicit_normalization_keeps_rebuild_holding_lock(db_engine, monkeypatch):
+    """非 generation 的活重建正持有重建锁时，同样不能按过期时间强行改写。"""
+    library_id = "live-legacy-rebuild-lock"
+    store, session_factory = _seed_interrupted_status(db_engine, library_id)
+    service = LibraryIndexService(store=store)
+    upsert_spy = Mock(side_effect=AssertionError("持锁的活重建不应被写回中断状态"))
+    monkeypatch.setattr(store, "upsert_status", upsert_spy)
+    lock = service._get_lock(library_id)
+    lock.acquire()
+    try:
+        status = service.normalize_interrupted_syncing_status(library_id)
+        assert status is not None and status.status == "syncing"
+        upsert_spy.assert_not_called()
+    finally:
+        lock.release()
+        with session_factory() as db:
+            db.query(LibraryIndexStatus).filter(
+                LibraryIndexStatus.library_id == library_id,
+            ).delete(synchronize_session=False)
+            db.commit()
+
+
 def test_candidate_token_wrapper_keeps_index_unavailable_fallback():
     service = object.__new__(LinkedSubtitleImportService)
 

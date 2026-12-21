@@ -1652,11 +1652,25 @@ class LibraryIndexService:
         self,
         library_id: str,
     ) -> Optional[IndexStatus]:
-        """进程重启后把遗留 syncing 收敛掉，不自动重建库存索引。"""
+        """进程重启后把遗留 syncing 收敛掉，不自动重建库存索引。
+
+        只供启动/显式恢复入口调用。普通读接口不能调用这里：写回状态会被
+        ``library_index_write`` 预算阻塞，而重建正持有该预算时会把事件循环卡住。
+        """
         status = self._store.get_status(library_id)
         if not status or status.status != 'syncing':
             return status
-        if self._has_running_rebuild_task(library_id) or not self._syncing_status_is_stale(status):
+        # generation 重建由候选代心跳和孤儿回收判定（见 recover_orphaned_building_generations）。
+        # 不能拿 status.updated_at 给活着的 building generation 定罪：扫描批次之间
+        # status 行不会持续更新时间，30 秒后会被误判为“上次中断”，进而把活重建
+        # 强行写成 ready 并卡在写预算上。
+        if getattr(status, "building_generation", None) is not None:
+            return status
+        if (
+            self._has_running_rebuild_task(library_id)
+            or self._get_lock(library_id).locked()
+            or not self._syncing_status_is_stale(status)
+        ):
             return status
 
         has_completed_snapshot = int(getattr(status, "last_full_scan_at", 0) or 0) > 0
@@ -2087,16 +2101,19 @@ class LibraryIndexService:
     def get_status_readonly(self, library_id: str) -> Optional[IndexStatus]:
         """只读持久化状态，不修复中断 syncing，也不获取索引写预算。
 
-        启动恢复和需要兼容历史行为的显式状态入口仍应调用 get_status；
-        仅需计算视图版本等纯读取场景使用本方法，避免读操作反过来排队写锁。
+        get_status 也保持相同的纯读语义；中断状态只能由启动/显式恢复入口的
+        normalize_interrupted_syncing_status / normalize_all_interrupted_syncing_statuses
+        修复。读路径触发写回会把整个 HTTP 事件循环堵在 library_index_write 上。
         """
         return self._store.get_status(library_id)
 
     def get_status(self, library_id: str) -> Optional[IndexStatus]:
-        return self.normalize_interrupted_syncing_status(library_id)
+        """读取索引状态；绝不为了修复状态而获取写预算。"""
+        return self.get_status_readonly(library_id)
 
     def list_all_status(self) -> list[IndexStatus]:
-        return self.normalize_all_interrupted_syncing_statuses()
+        """只读列出所有索引状态；显式恢复走 normalize_all_interrupted_syncing_statuses。"""
+        return self._store.list_all_status()
 
     def is_ready(self, library_id: str) -> bool:
         status = self.get_status(library_id)

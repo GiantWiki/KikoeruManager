@@ -971,6 +971,8 @@ def test_interrupted_initial_syncing_status_becomes_error(isolated_index):
     service._pending_tasks.clear()
     service._pending_tasks_by_library.clear()
 
+    # 进程启动时显式收敛中断状态；普通 get_status 读路径不再偷偷写回。
+    service.normalize_all_interrupted_syncing_statuses()
     status = service.get_status(library_id)
 
     assert status is not None
@@ -1008,6 +1010,7 @@ def test_interrupted_resyncing_status_restores_completed_snapshot_stats(isolated
     service._pending_tasks.clear()
     service._pending_tasks_by_library.clear()
 
+    service.normalize_all_interrupted_syncing_statuses()
     status = service.get_status(library_id)
 
     assert status is not None
