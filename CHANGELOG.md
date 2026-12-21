@@ -2,6 +2,16 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.86（2026-12-21）
+
+### 修复
+- **库存索引重建期间，选择「真库存」后文件列表一直加载不出来**：查询索引状态的读接口在状态读链路中调用会自修复的 `get_status`，遇到 `syncing` 状态会 `upsert_status` 并等待 `library_index_write` 写预算；此时库存重建正占用写预算，导致整个 HTTP 事件循环被同步阻塞（线上实测 113.6 秒，列表请求排队 114 秒）。同时，watcher 通过普通线程执行 generation 重建，不在 `_pending_tasks_by_library` 中，`status.updated_at` 超过 30 秒后会被误判为“上次同步中断”，被写成 `ready + error` 但仍保留 `building_generation`，页面持续显示“正在重建 / 同步中”。现 `get_status` / `list_all_status` 改为纯读，不再触发状态写回或申请写预算；中断状态只由启动 / 显式恢复入口修复，且会跳过仍有 `building_generation`、运行中重建任务或重建锁的活重建。修复前 v2.6.85 实测仍受影响；带索引自动恢复逻辑的历史版本也可能触发。不改变旧快照浏览与启动恢复规则。
+
+### 工程
+- 补 3 个回归用例：请求读状态 / 列表 / `is_ready` 不调用 `upsert_status`；带 `building_generation` 的活重建即使 `status.updated_at` 过期也不被显式恢复改写；持重建锁的旧式重建不被误杀。原有中断状态恢复用例改为显式调用启动恢复入口。
+
+---
+
 ## v2.6.85（2026-12-13）
 
 ### 修复
