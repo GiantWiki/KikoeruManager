@@ -4165,7 +4165,8 @@ class LibraryManager:
                 continue
             try:
                 stat_result = os.stat(path)
-                is_dir = os.path.isdir(path)
+                # os.path.isdir 内部会再次 stat；同一个 stat_result 已包含 D 类型位。
+                is_dir = stat.S_ISDIR(stat_result.st_mode)
             except OSError:
                 missing_paths.append(path)
                 continue
@@ -4502,8 +4503,11 @@ class LibraryManager:
                     browse_root=browse_root,
                     index_status=index_status,
                 )
+            # 真实 service 的 has_usable_snapshot 已确认 active view 至少有一条记录；
+            # 只有未实现该契约的旧 service / 测试桩才需要再补一次存在性查询。
             if (
                 library.type == "local"
+                and not callable(getattr(service, "has_usable_snapshot", None))
                 and hasattr(service, "has_library_entries")
                 and not service.has_library_entries(library.id)
             ):
@@ -4624,14 +4628,23 @@ class LibraryManager:
             # 诊断日志（v2.6.46）：把响应携带的索引水位一并打出，便于与前端
             # 「索引视图滞后丢弃」现象对照（前端 isIndexViewResponseCurrent 比的就是这两个值）。
             watermark = ""
+            watermark_info = payload.get("watermark")
             try:
-                status = service.get_status(library.id)
-                if status is not None:
+                if isinstance(watermark_info, dict) and watermark_info:
                     watermark = (
-                        f" accepted={int(getattr(status, 'accepted_seq', 0) or 0)}"
-                        f" materialized={int(getattr(status, 'materialized_seq', 0) or 0)}"
-                        f" generation={getattr(status, 'active_generation', None)}"
+                        f" accepted={int(watermark_info.get('accepted_seq', 0) or 0)}"
+                        f" materialized={int(watermark_info.get('materialized_seq', 0) or 0)}"
+                        f" generation={watermark_info.get('active_generation', None)}"
                     )
+                else:
+                    # 兼容未返回 watermark 的旧 service / 测试桩：保留原诊断水位。
+                    status = service.get_status(library.id)
+                    if status is not None:
+                        watermark = (
+                            f" accepted={int(getattr(status, 'accepted_seq', 0) or 0)}"
+                            f" materialized={int(getattr(status, 'materialized_seq', 0) or 0)}"
+                            f" generation={getattr(status, 'active_generation', None)}"
+                        )
             except Exception:
                 logger.debug("读取库存索引水位失败: lib=%s", library.id, exc_info=True)
             logger.info(

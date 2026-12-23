@@ -6,6 +6,7 @@ import time
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.orm import sessionmaker
 
 import app.core.library_index.service as service_module
@@ -14,6 +15,7 @@ from app.core.library_index.service import LibraryIndexService
 from app.core.library_index.snapshot_store import SnapshotStore
 from app.core.library_index.types import IndexEntry
 from app.models.database import (
+    LibraryIndexDirectoryStats,
     LibraryIndexEntry,
     LibraryIndexGeneration,
     LibraryIndexMutationEffect,
@@ -566,6 +568,180 @@ def test_cleanup_retired_generations_preserves_active_and_building(generation_en
     assert 1 in entries
     assert 2 not in entries
     assert 3 in entries
+
+
+def test_cleanup_removes_companion_rows_and_unreferenced_orphans(generation_env):
+    env = generation_env
+    library_id = "cleanup-derived-library"
+    _seed_active(env, library_id)
+    expired_at = get_local_now() - timedelta(hours=1)
+    with env.Session() as db:
+        db.add(LibraryIndexGeneration(
+            library_id=library_id,
+            generation=2,
+            state="retired",
+            build_base_seq=0,
+            reconciled_seq=0,
+            delete_after=expired_at,
+        ))
+        db.add(LibraryIndexRJEntry(
+            library_id=library_id,
+            generation=1,
+            rjcode="RJ00000001",
+            relative_path="old.txt",
+            absolute_path=str(env.root / "old.txt"),
+            entry_type="file",
+            depth=1,
+            materialized_seq=0,
+        ))
+        db.add(LibraryIndexDirectoryStats(
+            library_id=library_id,
+            generation=1,
+            parent_path="",
+            direct_children=1,
+            total_size=3,
+            top_level_dirs=0,
+            materialized_seq=0,
+        ))
+        db.commit()
+    _add_index_entry(
+        env, library_id=library_id, generation=2,
+        relative_path="retired.txt", rjcode="RJ00000002", entry_type="file",
+    )
+    _add_index_entry(
+        env, library_id=library_id, generation=99,
+        relative_path="orphan.txt", rjcode="RJ00000099", entry_type="file",
+    )
+    with env.Session() as db:
+        for generation, rjcode, relative_path in (
+            (2, "RJ00000002", "retired.txt"),
+            (99, "RJ00000099", "orphan.txt"),
+        ):
+            db.add(LibraryIndexRJEntry(
+                library_id=library_id,
+                generation=generation,
+                rjcode=rjcode,
+                relative_path=relative_path,
+                absolute_path=str(env.root / relative_path),
+                entry_type="file",
+                depth=1,
+                materialized_seq=0,
+            ))
+            db.add(LibraryIndexDirectoryStats(
+                library_id=library_id,
+                generation=generation,
+                parent_path="",
+                direct_children=1,
+                total_size=0,
+                top_level_dirs=0,
+                materialized_seq=0,
+            ))
+        db.commit()
+
+    removed = env.service.cleanup_retired_generations(
+        chunk_size=10,
+        max_chunks=20,
+        time_budget_seconds=10,
+    )
+
+    assert removed == 6
+    with env.Session() as db:
+        assert {
+            row.generation
+            for row in db.query(LibraryIndexEntry).filter_by(library_id=library_id)
+        } == {1}
+        assert {
+            (row.library_id, row.generation, row.rjcode)
+            for row in db.query(LibraryIndexRJEntry).filter_by(library_id=library_id)
+        } == {(library_id, 1, "RJ00000001")}
+        assert {
+            (row.generation, row.parent_path)
+            for row in db.query(LibraryIndexDirectoryStats).filter_by(library_id=library_id)
+        } == {(1, "")}
+        assert {
+            row.generation
+            for row in db.query(LibraryIndexGeneration).filter_by(library_id=library_id)
+        } == {1}
+
+
+def test_sync_rj_entries_batches_path_deletes(generation_env):
+    env = generation_env
+    library_id = "batch-rj-delete-library"
+    _seed_active(env, library_id)
+    rj_rows = {
+        "A/one.txt": "RJ00000011",
+        "A/two.txt": "RJ00000012",
+        "B/three.txt": "RJ00000013",
+        "C/four.txt": "RJ00000014",
+    }
+    for relative_path, rjcode in rj_rows.items():
+        _add_index_entry(
+            env, library_id=library_id, generation=1,
+            relative_path=relative_path, rjcode=rjcode, entry_type="file",
+        )
+    with env.Session() as db:
+        env.store._sync_rj_entries_in_session(db, library_id, 1)
+        db.commit()
+
+    engine = env.Session.kw["bind"]
+    deletes: list[str] = []
+
+    def _capture_delete(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM LIBRARY_INDEX_RJ_ENTRIES"):
+            deletes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _capture_delete)
+    try:
+        with env.Session() as db:
+            env.store._sync_rj_entries_in_session(
+                db, library_id, 1, ["A", "B/three.txt"],
+            )
+            db.commit()
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_delete)
+
+    assert len(deletes) == 1
+    with env.Session() as db:
+        rows = db.query(LibraryIndexRJEntry).filter_by(
+            library_id=library_id, generation=1,
+        ).all()
+        assert {row.relative_path for row in rows} == set(rj_rows)
+
+
+def test_refresh_directory_stats_matches_legacy_null_root(generation_env):
+    env = generation_env
+    library_id = "null-root-stats-library"
+    _seed_active(env, library_id)
+    now = int(time.time() * 1000)
+    with env.Session() as db:
+        db.add(LibraryIndexEntry(
+            library_id=library_id,
+            generation=1,
+            materialized_seq=0,
+            entry_type="file",
+            relative_path="legacy.txt",
+            absolute_path=str(env.root / "legacy.txt"),
+            name="legacy.txt",
+            name_sort_key="legacy.txt",
+            parent_path=None,
+            size=5,
+            file_count=0,
+            mtime=1,
+            depth=1,
+            indexed_at=now,
+        ))
+        db.commit()
+        env.store._refresh_directory_stats_in_session(
+            db, library_id, 1, [""], materialized_seq=0,
+        )
+        db.commit()
+        row = db.query(LibraryIndexDirectoryStats).filter_by(
+            library_id=library_id, generation=1, parent_path="",
+        ).one()
+
+    assert row.direct_children == 2
+    assert row.total_size == 8
+    assert row.top_level_dirs == 0
 
 
 def test_repair_status_statistics_recounts_only_stable_active_view(generation_env):

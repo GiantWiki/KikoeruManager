@@ -896,14 +896,92 @@ class LibraryIndexService:
         finally:
             lock.release()
 
+    @staticmethod
+    def _delete_generation_data_chunk(
+        db,
+        library_id: str,
+        generation: int,
+        *,
+        chunk_size: int,
+        orphan_only: bool = False,
+    ) -> int:
+        """按小批删除 generation 的三张派生表，返回本次删除行数。"""
+        params = {
+            "library_id": library_id,
+            "generation": max(1, int(generation or 1)),
+            "chunk_size": max(1, int(chunk_size or 1)),
+        }
+        orphan_guard = ""
+        if orphan_only:
+            orphan_guard = """
+                    AND NOT EXISTS (
+                        SELECT 1 FROM library_index_generations g
+                         WHERE g.library_id = :library_id
+                           AND g.generation = :generation
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM library_index_status s
+                         WHERE s.library_id = :library_id
+                           AND (s.active_generation = :generation
+                                OR s.building_generation = :generation)
+                    )
+            """
+        removed = 0
+        for table in (
+            "library_index_entries",
+            "library_index_rj_entries",
+            "library_index_directory_stats",
+        ):
+            result = db.execute(text(f"""
+                DELETE FROM {table}
+                 WHERE id IN (
+                     SELECT id
+                       FROM {table}
+                      WHERE library_id = :library_id
+                        AND generation = :generation
+                        {orphan_guard}
+                      LIMIT :chunk_size
+                 )
+            """), params)
+            removed += max(int(result.rowcount or 0), 0)
+        return removed
+
+    @staticmethod
+    def _find_orphan_generation_groups(db) -> list[tuple[str, int]]:
+        """找出没有 generation 元数据、且既非 active 也非 building 的派生行分组。"""
+        rows = db.execute(text("""
+            SELECT DISTINCT library_id, generation
+              FROM (
+                    SELECT library_id, generation FROM library_index_entries
+                    UNION ALL
+                    SELECT library_id, generation FROM library_index_rj_entries
+                    UNION ALL
+                    SELECT library_id, generation FROM library_index_directory_stats
+              ) data
+             WHERE EXISTS (
+                   SELECT 1 FROM library_index_status s
+                    WHERE s.library_id = data.library_id
+                      AND data.generation <> s.active_generation
+                      AND (s.building_generation IS NULL
+                           OR data.generation <> s.building_generation)
+             )
+               AND NOT EXISTS (
+                   SELECT 1 FROM library_index_generations g
+                    WHERE g.library_id = data.library_id
+                      AND g.generation = data.generation
+             )
+             ORDER BY library_id, generation
+        """)).all()
+        return [(str(row[0]), int(row[1])) for row in rows]
+
     def cleanup_retired_generations(
         self,
         *,
         chunk_size: int = GENERATION_CLEANUP_CHUNK_SIZE,
-        max_chunks: int = 20,
-        time_budget_seconds: float = 20.0,
+        max_chunks: int = 50,
+        time_budget_seconds: float = 60.0,
     ) -> int:
-        """分批清理过期 generation，且绝不删除 status 仍引用的代。
+        """分批清理过期 generation 的三张派生表及无元数据孤儿代，绝不删除 status 仍引用的代。
 
         旧实现没有调用点，并且一旦被调用会无限清到结束，容易长时间占满索引写预算。
         这里增加批次和时间预算，交给周期维护多轮完成。
@@ -914,6 +992,7 @@ class LibraryIndexService:
         max_chunks = max(1, int(max_chunks or 1))
         deadline = time.monotonic() + max(1.0, float(time_budget_seconds or 20.0))
         chunks = 0
+        orphan_groups: Optional[list[tuple[str, int]]] = None
         while chunks < max_chunks and time.monotonic() < deadline:
             with get_resource_budget_service().acquire_sync(
                 "library_index_write",
@@ -951,28 +1030,41 @@ class LibraryIndexService:
                         .with_for_update(skip_locked=True, of=LibraryIndexGeneration)
                         .first()
                     )
+                    orphan_only = False
                     if candidate is None:
-                        db.rollback()
-                        break
-                    ids = [
-                        row[0]
-                        for row in db.query(LibraryIndexEntry.id).filter(
-                            LibraryIndexEntry.library_id == candidate.library_id,
-                            LibraryIndexEntry.generation == candidate.generation,
-                        ).order_by(LibraryIndexEntry.id.asc()).limit(chunk_size).all()
-                    ]
-                    if ids:
-                        db.query(LibraryIndexEntry).filter(
-                            LibraryIndexEntry.id.in_(ids)
-                        ).delete(synchronize_session=False)
-                        removed += len(ids)
+                        if orphan_groups is None:
+                            orphan_groups = self._find_orphan_generation_groups(db)
+                        if not orphan_groups:
+                            db.rollback()
+                            break
+                        library_id, generation = orphan_groups[0]
+                        orphan_only = True
                     else:
-                        logger.info(
-                            "[索引维护] 过期 generation 清理完成 library=%s generation=%s",
-                            candidate.library_id,
-                            candidate.generation,
-                        )
-                        db.delete(candidate)
+                        library_id = candidate.library_id
+                        generation = int(candidate.generation)
+                    deleted = self._delete_generation_data_chunk(
+                        db,
+                        library_id,
+                        generation,
+                        chunk_size=chunk_size,
+                        orphan_only=orphan_only,
+                    )
+                    removed += deleted
+                    if deleted == 0:
+                        if orphan_only:
+                            logger.info(
+                                "[索引维护] 孤儿 generation 清理完成 library=%s generation=%s",
+                                library_id,
+                                generation,
+                            )
+                            orphan_groups.pop(0)
+                        else:
+                            logger.info(
+                                "[索引维护] 过期 generation 清理完成 library=%s generation=%s",
+                                candidate.library_id,
+                                candidate.generation,
+                            )
+                            db.delete(candidate)
                         completed_generations += 1
                     db.commit()
                     chunks += 1
@@ -1136,9 +1228,9 @@ class LibraryIndexService:
     def run_periodic_maintenance(
         self,
         *,
-        generation_chunk_size: int = 1000,
-        generation_max_chunks: int = 10,
-        generation_time_budget_seconds: float = 15.0,
+        generation_chunk_size: int = 5000,
+        generation_max_chunks: int = 50,
+        generation_time_budget_seconds: float = 60.0,
         rjcode_limit: int = 1000,
         rjcode_max_batches: int = 10,
     ) -> dict[str, object]:

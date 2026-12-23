@@ -760,6 +760,7 @@ class SnapshotStore:
             return
 
         for parent_path in paths:
+            # 用 parent_path 原列过滤（不包 COALESCE），确保命中 children 索引。
             db.execute(text("""
                 DELETE FROM library_index_directory_stats
                  WHERE library_id = :library_id
@@ -786,7 +787,8 @@ class SnapshotStore:
                   FROM library_index_entries
                  WHERE library_id = :library_id
                    AND generation = :generation
-                   AND COALESCE(parent_path, '') = :parent_path
+                   AND (parent_path = :parent_path
+                        OR (:parent_path = '' AND parent_path IS NULL))
                     AND (CAST(:materialized_seq AS BIGINT) IS NULL
                          OR materialized_seq <= CAST(:materialized_seq AS BIGINT))
                    AND NOT EXISTS (
@@ -875,11 +877,11 @@ class SnapshotStore:
                   FROM library_index_entries
                  WHERE library_id = :library_id
                    AND generation = :generation
-                   AND (COALESCE(parent_path, '') = :root
-                        OR (COALESCE(parent_path, '') >= :prefix
-                            AND COALESCE(parent_path, '') < :upper_bound))
-                   AND (CAST(:materialized_seq AS BIGINT) IS NULL
-                        OR materialized_seq <= CAST(:materialized_seq AS BIGINT))
+                   AND (parent_path = :root
+                        OR (parent_path >= :prefix
+                            AND parent_path < :upper_bound))
+                    AND (CAST(:materialized_seq AS BIGINT) IS NULL
+                         OR materialized_seq <= CAST(:materialized_seq AS BIGINT))
                    AND NOT EXISTS (
                        SELECT 1
                          FROM library_index_pending_masks mask
@@ -924,26 +926,6 @@ class SnapshotStore:
             path_filter = ""
             params = {}
         else:
-            for path in paths:
-                db.execute(text("""
-                    DELETE FROM library_index_rj_entries
-                     WHERE library_id = :library_id
-                       AND generation = :generation
-                       AND (relative_path = :path
-                            OR (relative_path >= :prefix
-                                AND relative_path < :upper_bound))
-                """), {
-                    "library_id": library_id,
-                    "generation": normalized_generation,
-                    "path": path,
-                    "prefix": f"{path}/" if path else "",
-                    "upper_bound": f"{path}0" if path else "\uffff",
-                })
-            path_filter = "AND (" + " OR ".join(
-                "e.relative_path = :path_%d OR (e.relative_path >= :prefix_%d AND e.relative_path < :upper_%d)"
-                % (idx, idx, idx)
-                for idx in range(len(paths))
-            ) + ")"
             params = {
                 key: value
                 for idx, path in enumerate(paths)
@@ -953,6 +935,28 @@ class SnapshotStore:
                     (f"upper_{idx}", f"{path}0" if path else "\uffff"),
                 )
             }
+            path_terms = " OR ".join(
+                "(relative_path = :path_%d OR (relative_path >= :prefix_%d AND relative_path < :upper_%d))"
+                % (idx, idx, idx)
+                for idx in range(len(paths))
+            )
+            # 与下面的 INSERT 使用同一批路径条件，但只发一条 DELETE；
+            # 逐路径循环会让每条 DELETE 都重新扫描当前 generation 的整批 RJ 行。
+            db.execute(text(f"""
+                DELETE FROM library_index_rj_entries
+                 WHERE library_id = :library_id
+                   AND generation = :generation
+                   AND ({path_terms})
+            """), {
+                **params,
+                "library_id": library_id,
+                "generation": normalized_generation,
+            })
+            path_filter = "AND (" + " OR ".join(
+                "e.relative_path = :path_%d OR (e.relative_path >= :prefix_%d AND e.relative_path < :upper_%d)"
+                % (idx, idx, idx)
+                for idx in range(len(paths))
+            ) + ")"
         params.update({
             "library_id": library_id,
             "generation": normalized_generation,
@@ -3689,12 +3693,18 @@ class SnapshotStore:
             status = db.query(
                 LibraryIndexStatus.active_generation,
                 LibraryIndexStatus.materialized_seq,
+                LibraryIndexStatus.accepted_seq,
                 LibraryIndexStatus.view_revision,
             ).filter(
                 LibraryIndexStatus.library_id == library_id,
             ).first()
             active_generation = int(getattr(status, "active_generation", 1) or 1)
             visible_seq = int(getattr(status, "materialized_seq", 0) or 0)
+            watermark = {
+                "accepted_seq": int(getattr(status, "accepted_seq", 0) or 0),
+                "materialized_seq": visible_seq,
+                "active_generation": active_generation,
+            }
             q = self._active_view_query(
                 db,
                 db.query(LibraryIndexEntry),
@@ -3786,6 +3796,7 @@ class SnapshotStore:
                 "has_next_page": has_next_page,
                 "next_page_cursor": next_page_cursor,
                 "used_page_cursor": bool(cursor_key),
+                "watermark": watermark,
             }
 
     def list_subtree_entries(
