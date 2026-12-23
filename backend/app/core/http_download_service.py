@@ -22,6 +22,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, unquote, urljoin, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
@@ -106,6 +107,9 @@ _PIKPAK_ARIA2_MIN_TRIES = 10
 _PIKPAK_ARIA2_MIN_RETRY_WAIT = 10
 _PIKPAK_ARIA2_MIN_CONNECT_TIMEOUT = 30
 _PIKPAK_ARIA2_MIN_TIMEOUT = 120
+# aria2 的 --max-connection-per-server 合法范围是 1-16；超过 16 时 aria2.addUri
+# 直接返回 HTTP 400。设置页历史上允许填到 32，旧配置可能残留 >16 的值，提交前夹紧。
+_ARIA2_MAX_CONNECTION_PER_SERVER = 16
 _SHARE_PREVIEW_ONLY_SOURCES = {"pikpak", "transferit"}
 _FILE_LEVEL_SELECTION_SOURCES = _SHARE_PREVIEW_ONLY_SOURCES | {"gofile", "google_drive"}
 _GOFILE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -5920,6 +5924,22 @@ class HttpDownloadService:
             try:
                 with urlopen(request, timeout=8) as response:
                     body = json.loads(response.read().decode("utf-8"))
+            except HTTPError as exc:
+                # aria2 用 HTTP 400 承载 JSON-RPC error（例如选项超范围、鉴权失败），
+                # 真正原因只在响应体里；只看 str(exc) 会只剩 "HTTP Error 400: Bad Request"。
+                aria2_message = ""
+                try:
+                    error_body = json.loads(exc.read().decode("utf-8", "replace"))
+                    aria2_message = str((error_body.get("error") or {}).get("message") or "").strip()
+                except Exception:
+                    aria2_message = ""
+                if aria2_message:
+                    # 参数 / 鉴权类业务拒绝，不是控制接口失联；不进入失联计数和进程快照诊断。
+                    raise HttpDownloadError(
+                        f"aria2 拒绝 {method} 请求: {self._sanitize_error(aria2_message)}"
+                    ) from exc
+                reason = self._sanitize_error(exc) or exc.__class__.__name__
+                raise HttpDownloadRpcError(f"本机 aria2 控制接口 {method} 请求失败: {reason}") from exc
             except Exception as exc:
                 # 控制接口异常与源站下载异常必须分开，不能仅显示 timed out。
                 reason = self._sanitize_error(exc) or exc.__class__.__name__
@@ -6042,7 +6062,10 @@ class HttpDownloadService:
         cfg = self._config()
         source = str(item.get("source") or "").strip().lower()
         split = max(1, int(getattr(cfg, "split", 8) or 8))
-        max_connection = max(1, int(getattr(cfg, "max_connection_per_server", 8) or 8))
+        max_connection = min(
+            _ARIA2_MAX_CONNECTION_PER_SERVER,
+            max(1, int(getattr(cfg, "max_connection_per_server", 8) or 8)),
+        )
         options = {
             "dir": target_dir,
             "out": item["filename"],
@@ -6091,7 +6114,11 @@ class HttpDownloadService:
     def _gofile_split_limit(self) -> int:
         cfg = self._config()
         value = getattr(cfg, "gofile_split", _GOFILE_DEFAULT_ARIA2_SPLIT)
-        return min(32, max(1, int(value or _GOFILE_DEFAULT_ARIA2_SPLIT)))
+        # gofile 同时把这个值传给 split 和 max-connection-per-server；后者上限 16。
+        return min(
+            _ARIA2_MAX_CONNECTION_PER_SERVER,
+            max(1, int(value or _GOFILE_DEFAULT_ARIA2_SPLIT)),
+        )
 
     def _gofile_max_active_files(self) -> int:
         cfg = self._config()

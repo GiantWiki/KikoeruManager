@@ -392,6 +392,15 @@ class HttpDownloaderConfig(BaseModel):
     timeout_seconds: int = 60
     allow_private_network: bool = False
     conflict_policy: str = "resume"
+
+    @model_validator(mode='after')
+    def normalize_aria2_connection_limits(self):
+        # aria2 --max-connection-per-server 只接受 1-16（超过时 aria2.addUri 返回 HTTP 400）。
+        # 旧前端允许填到 32，加载旧配置 / 保存设置时把存量越界值夹回合法范围。
+        self.max_connection_per_server = min(16, max(1, int(self.max_connection_per_server or 8)))
+        self.gofile_split = min(16, max(1, int(self.gofile_split or 5)))
+        return self
+
     gofile_token: str = ""
     google_drive_oauth_enabled: bool = False
     google_drive_oauth_client_mode: str = "builtin"

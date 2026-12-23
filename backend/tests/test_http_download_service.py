@@ -1,4 +1,5 @@
 import asyncio
+import io
 import os
 import sys
 import types
@@ -6,6 +7,7 @@ import types
 import pytest
 from pathlib import Path
 from unittest.mock import AsyncMock
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 
 from app.core.http_download_service import (
@@ -40,6 +42,57 @@ async def test_rpc_timeout_identifies_control_interface_without_exposing_secret(
     assert "本机 aria2 控制接口 aria2.tellStatus" in str(captured.value)
     assert "timed out" in str(captured.value)
     assert daemon.secret not in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_rpc_http_error_surfaces_aria2_json_message(monkeypatch):
+    """aria2 用 HTTP 400 返回 JSON-RPC error；必须把响应体里的真实原因透出来。
+
+    实测 max-connection-per-server=20 时 aria2.addUri 就返回这种 400。
+    """
+    service = HttpDownloadService()
+    daemon = Aria2Daemon(process=None, endpoint="http://127.0.0.1:6800/jsonrpc", secret="private-rpc-secret")
+
+    def reject(*args, **kwargs):
+        raise HTTPError(
+            "http://127.0.0.1:6800/jsonrpc",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(
+                b'{"id":1,"jsonrpc":"2.0","error":{"code":1,'
+                b'"message":"We encountered a problem while processing the option \'--max-connection-per-server\'."}}'
+            ),
+        )
+
+    monkeypatch.setattr("app.core.http_download_service.urlopen", reject)
+    with pytest.raises(HttpDownloadError) as captured:
+        await service._rpc_call_raw(
+            daemon, "aria2.addUri", [["https://example.com/a"], {"max-connection-per-server": "20"}]
+        )
+    message = str(captured.value)
+    assert "aria2 拒绝 aria2.addUri 请求" in message
+    assert "--max-connection-per-server" in message
+    assert "HTTP Error 400" not in message
+    # 参数拒绝不是控制接口失联，不该被计入失联诊断。
+    assert daemon.rpc_failure_count == 0
+
+
+@pytest.mark.asyncio
+async def test_rpc_http_error_without_json_body_keeps_control_interface_error(monkeypatch):
+    service = HttpDownloadService()
+    daemon = Aria2Daemon(process=None, endpoint="http://127.0.0.1:6800/jsonrpc", secret="private-rpc-secret")
+
+    def reject(*args, **kwargs):
+        raise HTTPError(
+            "http://127.0.0.1:6800/jsonrpc", 400, "Bad Request", {}, io.BytesIO(b"<html>bad gateway</html>")
+        )
+
+    monkeypatch.setattr("app.core.http_download_service.urlopen", reject)
+    with pytest.raises(HttpDownloadRpcError) as captured:
+        await service._rpc_call_raw(daemon, "aria2.addUri", [["https://example.com/a"], {}])
+    assert "本机 aria2 控制接口 aria2.addUri 请求失败" in str(captured.value)
+    assert "HTTP Error 400" in str(captured.value)
 
 
 @pytest.mark.asyncio
@@ -5020,6 +5073,34 @@ def test_gofile_aria2_options_use_configured_splits(monkeypatch, tmp_path):
 
     assert options["split"] == "4"
     assert options["max-connection-per-server"] == "4"
+
+
+def test_aria2_options_clamp_max_connection_to_aria2_limit(monkeypatch, tmp_path):
+    # 线上 v2.6.87 的真实配置：split=20 合法，max_connection_per_server=20 会被 aria2 400 拒绝。
+    bind_config(monkeypatch, tmp_path, split=20, max_connection_per_server=20)
+    service = HttpDownloadService()
+
+    options = service._aria2_options({"source": "pikpak", "filename": "voice.zip"}, str(tmp_path))
+
+    assert options["split"] == "20"
+    assert options["max-connection-per-server"] == "16"
+
+
+def test_gofile_split_limit_is_clamped_to_aria2_limit(monkeypatch, tmp_path):
+    bind_config(monkeypatch, tmp_path, gofile_split=32)
+    service = HttpDownloadService()
+
+    options = service._aria2_options({"source": "gofile", "filename": "voice.zip"}, str(tmp_path))
+
+    assert options["split"] == "16"
+    assert options["max-connection-per-server"] == "16"
+
+
+def test_http_downloader_config_normalizes_legacy_connection_limit():
+    config = HttpDownloaderConfig(max_connection_per_server=20, gofile_split=32)
+
+    assert config.max_connection_per_server == 16
+    assert config.gofile_split == 16
 
 
 def test_gofile_aria2_options_reduce_connections_and_extend_timeout_on_retry(monkeypatch, tmp_path):
