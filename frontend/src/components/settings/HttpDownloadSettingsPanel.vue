@@ -76,8 +76,8 @@
             <SettingsFieldCard label="分片数">
               <SettingsNumberStepper v-model="config.http_downloader.split" :min="1" :max="32" />
             </SettingsFieldCard>
-            <SettingsFieldCard label="单站连接">
-              <SettingsNumberStepper v-model="config.http_downloader.max_connection_per_server" :min="1" :max="32" />
+            <SettingsFieldCard label="单站连接" hint="aria2 硬上限 16，超过会被 aria2 直接拒绝。">
+              <SettingsNumberStepper v-model="config.http_downloader.max_connection_per_server" :min="1" :max="16" />
             </SettingsFieldCard>
           </div>
 
@@ -113,8 +113,8 @@
             <SettingsFieldCard label="Gofile 并发文件">
               <SettingsNumberStepper v-model="config.http_downloader.gofile_max_concurrent_downloads" :min="1" :max="16" />
             </SettingsFieldCard>
-            <SettingsFieldCard label="Gofile 分片数">
-              <SettingsNumberStepper v-model="config.http_downloader.gofile_split" :min="1" :max="32" />
+            <SettingsFieldCard label="Gofile 分片数" hint="同时作为单站连接数，aria2 硬上限 16。">
+              <SettingsNumberStepper v-model="config.http_downloader.gofile_split" :min="1" :max="16" />
             </SettingsFieldCard>
           </div>
         </div>
