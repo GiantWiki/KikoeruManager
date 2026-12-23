@@ -664,6 +664,55 @@ def test_cleanup_removes_companion_rows_and_unreferenced_orphans(generation_env)
         } == {1}
 
 
+def test_cleanup_rotates_unreferenced_orphans_while_retired_candidates_remain(generation_env):
+    """到期 retired 代一直存在时，孤立旧代也必须分到 chunk，不能饿死。
+
+    线上 309 个无元数据 RJ 孤儿代曾因为 retired/failed 队列清不完而一直没被处理；
+    这里用 max_chunks=2 锁死预算，验证孤儿和到期代各拿到一个 chunk。
+    """
+    env = generation_env
+    library_id = "cleanup-orphan-fairness-library"
+    _seed_active(env, library_id)
+    expired_at = get_local_now() - timedelta(hours=1)
+    with env.Session() as db:
+        db.add(LibraryIndexGeneration(
+            library_id=library_id,
+            generation=2,
+            state="retired",
+            build_base_seq=0,
+            reconciled_seq=0,
+            delete_after=expired_at,
+        ))
+        db.commit()
+    for index in range(3):
+        _add_index_entry(
+            env, library_id=library_id, generation=2,
+            relative_path=f"retired-{index}.txt", entry_type="file",
+        )
+        _add_index_entry(
+            env, library_id=library_id, generation=99,
+            relative_path=f"orphan-{index}.txt", entry_type="file",
+        )
+
+    removed = env.service.cleanup_retired_generations(
+        chunk_size=1,
+        max_chunks=2,
+        time_budget_seconds=10,
+    )
+
+    with env.Session() as db:
+        retired_left = db.query(LibraryIndexEntry).filter_by(
+            library_id=library_id, generation=2,
+        ).count()
+        orphan_left = db.query(LibraryIndexEntry).filter_by(
+            library_id=library_id, generation=99,
+        ).count()
+    # chunk 0 给孤儿，chunk 1 给 retired；pre-fix 时两个 chunk 都会被 retired 占走，孤儿 3 行不变。
+    assert removed == 2
+    assert orphan_left == 2
+    assert retired_left == 2
+
+
 def test_sync_rj_entries_batches_path_deletes(generation_env):
     env = generation_env
     library_id = "batch-rj-delete-library"

@@ -985,6 +985,8 @@ class LibraryIndexService:
 
         旧实现没有调用点，并且一旦被调用会无限清到结束，容易长时间占满索引写预算。
         这里增加批次和时间预算，交给周期维护多轮完成。
+        无元数据孤儿代不能只在到期代清完时才处理：重建会持续产生 retired 代，孤儿会被
+        永久饿死。每轮第一块和之后每隔一块让给孤儿，总预算不变，仍然是缓慢推进。
         """
         removed = 0
         completed_generations = 0
@@ -1000,48 +1002,55 @@ class LibraryIndexService:
             ):
                 db = SessionLocal()
                 try:
-                    candidate = (
-                        db.query(LibraryIndexGeneration)
-                        .outerjoin(
-                            LibraryIndexStatus,
-                            LibraryIndexStatus.library_id == LibraryIndexGeneration.library_id,
-                        )
-                        .filter(
-                            LibraryIndexGeneration.state.in_(("retired", "failed")),
-                            LibraryIndexGeneration.delete_after.isnot(None),
-                            LibraryIndexGeneration.delete_after <= get_local_now(),
-                            or_(
-                                LibraryIndexStatus.library_id.is_(None),
-                                and_(
-                                    LibraryIndexStatus.active_generation
-                                    != LibraryIndexGeneration.generation,
-                                    or_(
-                                        LibraryIndexStatus.building_generation.is_(None),
-                                        LibraryIndexStatus.building_generation
+                    prefer_orphan = chunks % 2 == 0
+                    if prefer_orphan and orphan_groups is None:
+                        orphan_groups = self._find_orphan_generation_groups(db)
+                    orphan_only = bool(prefer_orphan and orphan_groups)
+                    candidate = None
+                    if orphan_only:
+                        library_id, generation = orphan_groups[0]
+                    else:
+                        candidate = (
+                            db.query(LibraryIndexGeneration)
+                            .outerjoin(
+                                LibraryIndexStatus,
+                                LibraryIndexStatus.library_id == LibraryIndexGeneration.library_id,
+                            )
+                            .filter(
+                                LibraryIndexGeneration.state.in_(("retired", "failed")),
+                                LibraryIndexGeneration.delete_after.isnot(None),
+                                LibraryIndexGeneration.delete_after <= get_local_now(),
+                                or_(
+                                    LibraryIndexStatus.library_id.is_(None),
+                                    and_(
+                                        LibraryIndexStatus.active_generation
                                         != LibraryIndexGeneration.generation,
+                                        or_(
+                                            LibraryIndexStatus.building_generation.is_(None),
+                                            LibraryIndexStatus.building_generation
+                                            != LibraryIndexGeneration.generation,
+                                        ),
                                     ),
                                 ),
-                            ),
+                            )
+                            .order_by(
+                                LibraryIndexGeneration.delete_after.asc(),
+                                LibraryIndexGeneration.id.asc(),
+                            )
+                            .with_for_update(skip_locked=True, of=LibraryIndexGeneration)
+                            .first()
                         )
-                        .order_by(
-                            LibraryIndexGeneration.delete_after.asc(),
-                            LibraryIndexGeneration.id.asc(),
-                        )
-                        .with_for_update(skip_locked=True, of=LibraryIndexGeneration)
-                        .first()
-                    )
-                    orphan_only = False
-                    if candidate is None:
-                        if orphan_groups is None:
-                            orphan_groups = self._find_orphan_generation_groups(db)
-                        if not orphan_groups:
-                            db.rollback()
-                            break
-                        library_id, generation = orphan_groups[0]
-                        orphan_only = True
-                    else:
-                        library_id = candidate.library_id
-                        generation = int(candidate.generation)
+                        if candidate is None:
+                            if orphan_groups is None:
+                                orphan_groups = self._find_orphan_generation_groups(db)
+                            if not orphan_groups:
+                                db.rollback()
+                                break
+                            library_id, generation = orphan_groups[0]
+                            orphan_only = True
+                        else:
+                            library_id = candidate.library_id
+                            generation = int(candidate.generation)
                     deleted = self._delete_generation_data_chunk(
                         db,
                         library_id,
