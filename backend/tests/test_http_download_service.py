@@ -2736,6 +2736,63 @@ async def test_preview_urls_adds_selection_keys(monkeypatch, tmp_path):
     assert preview["items"][0]["selection_key"] != preview["items"][1]["selection_key"]
 
 
+@pytest.mark.asyncio
+async def test_preview_urls_reuses_short_lived_cache_without_sharing_mutable_items(
+    monkeypatch, tmp_path
+):
+    service = HttpDownloadService()
+    resolve_calls = []
+    preview_calls = []
+
+    async def fake_resolve_source_urls(
+        urls,
+        materialize=False,
+        selected_items=None,
+        target_subdir="",
+        conflict_policy="",
+    ):
+        resolve_calls.append(list(urls))
+        return {
+            "urls": list(urls),
+            "source_items": [],
+            "failed_items": [],
+            "source_modes": ["http"],
+        }
+
+    async def fake_preview_url(raw_url, **_kwargs):
+        preview_calls.append(raw_url)
+        filename = raw_url.rsplit("/", 1)[-1]
+        return {
+            "ok": True,
+            "url": raw_url,
+            "masked_url": raw_url,
+            "host": "example.com",
+            "source": "http",
+            "filename": filename,
+            "relative_path": filename,
+            "final_path": str(tmp_path / filename),
+            "target_dir": str(tmp_path),
+            "size_bytes": 1,
+            "resumable": True,
+        }
+
+    monkeypatch.setattr(service, "_download_root", lambda: str(tmp_path))
+    monkeypatch.setattr(service, "resolve_source_urls", fake_resolve_source_urls)
+    monkeypatch.setattr(service, "preview_url", fake_preview_url)
+
+    url = "https://example.com/a.zip"
+    first = await service.preview_urls([url])
+    first["items"][0]["filename"] = "mutated.zip"
+    second = await service.preview_urls([url])
+
+    assert len(resolve_calls) == 1
+    assert len(preview_calls) == 1
+    assert second["items"][0]["filename"] == "a.zip"
+
+    await service.preview_urls([url], target_subdir="other")
+    assert len(resolve_calls) == 2
+
+
 def test_filter_preview_selection_keeps_only_selected_items(tmp_path):
     service = HttpDownloadService()
     preview = {

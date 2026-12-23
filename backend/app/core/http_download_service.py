@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import contextlib
 import hashlib
 import html
@@ -450,6 +451,7 @@ class HttpDownloadService:
         self._pikpak_status_refresh_tasks: Dict[str, asyncio.Task] = {}
         self._transferit_target_lock = asyncio.Lock()
         self._active_transferit_targets: set[str] = set()
+        self._preview_cache: Dict[tuple, tuple[float, Dict[str, Any]]] = {}
 
     def _config(self):
         return get_config().http_downloader
@@ -5297,7 +5299,64 @@ class HttpDownloadService:
             "warning": source_item.get("warning") or "",
         }
 
+    _PREVIEW_CACHE_TTL_SECONDS = 30.0
+    _PREVIEW_CACHE_MAX_ENTRIES = 32
+
+    def _get_cached_preview(self, key: tuple) -> Optional[Dict[str, Any]]:
+        entry = self._preview_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            self._preview_cache.pop(key, None)
+            return None
+        return copy.deepcopy(value)
+
+    def _set_cached_preview(self, key: tuple, value: Dict[str, Any]) -> None:
+        now = time.monotonic()
+        if len(self._preview_cache) >= self._PREVIEW_CACHE_MAX_ENTRIES:
+            for cached_key, (expires_at, _) in list(self._preview_cache.items()):
+                if expires_at <= now:
+                    self._preview_cache.pop(cached_key, None)
+        self._preview_cache[key] = (
+            now + self._PREVIEW_CACHE_TTL_SECONDS,
+            copy.deepcopy(value),
+        )
+        while len(self._preview_cache) > self._PREVIEW_CACHE_MAX_ENTRIES:
+            self._preview_cache.pop(next(iter(self._preview_cache)), None)
+
     async def preview_urls(
+        self,
+        urls: List[str],
+        target_subdir: str = "",
+        conflict_policy: str = "",
+        *,
+        materialize_sources: bool = False,
+        selected_items: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        cache_key = None
+        if not materialize_sources and not selected_items:
+            cache_key = (
+                tuple(str(url or "").strip() for url in urls),
+                str(target_subdir or ""),
+                str(conflict_policy or ""),
+                self._download_root(),
+            )
+            cached = self._get_cached_preview(cache_key)
+            if cached is not None:
+                return cached
+        preview = await self._preview_urls_uncached(
+            urls,
+            target_subdir=target_subdir,
+            conflict_policy=conflict_policy,
+            materialize_sources=materialize_sources,
+            selected_items=selected_items,
+        )
+        if cache_key is not None:
+            self._set_cached_preview(cache_key, preview)
+        return preview
+
+    async def _preview_urls_uncached(
         self,
         urls: List[str],
         target_subdir: str = "",
