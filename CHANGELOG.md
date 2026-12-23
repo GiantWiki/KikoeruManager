@@ -2,6 +2,17 @@
 
 本文件记录 KikoeruManager 的版本变化、功能更新与问题修复。更早的历史版本可通过 GitHub Tags 与提交历史查看。
 
+## v2.6.88（2026-12-23）
+
+### 修复
+- **HTTP 外链 / PikPak 下载在 `aria2.addUri` 报 HTTP Error 400**：设置中「单站连接」超过 aria2 `--max-connection-per-server` 的硬上限 16（设置页此前允许调到 32，v2.6.87 实测配置为 20）时，aria2 直接以 HTTP 400 拒绝 `aria2.addUri`，整单下载失败。现在提交 aria2 前把单站连接夹紧到 1–16，Gofile 分片数同理；加载 / 保存旧配置也会收敛到合法范围，设置页上限改为 16。`分片数`（split）不受 16 限制，仍按配置生效。
+- **aria2 参数错误不再只显示 `HTTP Error 400: Bad Request`**：aria2 用 HTTP 400 返回 JSON-RPC error；现在读取响应体并透出 `error.message`（例如 `We encountered a problem while processing the option '--max-connection-per-server'`），按业务错误展示，不再误计入控制接口失联诊断。
+
+### 工程
+- 新增 5 条回归覆盖：HTTPError 响应体消息透出、非 JSON 响应回退、单站连接夹紧、Gofile 分片夹紧、旧配置规范化。
+
+---
+
 ## v2.6.87（2026-12-23）
 
 ### 性能
