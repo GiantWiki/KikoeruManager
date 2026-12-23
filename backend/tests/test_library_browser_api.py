@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -2745,3 +2746,68 @@ def test_index_replace_many_records_one_ledger_envelope(monkeypatch):
     assert all(effect["kind"] == "reconcile" for effect in effects)
     assert captured["filesystem_started"] == "replace-operation"
     assert captured["finalize"]["actual_result"]["path_count"] == 200
+
+
+def test_move_to_real_offloads_filesystem_move_to_worker_thread(monkeypatch, tmp_path):
+    staging_root = tmp_path / "staging"
+    real_root = tmp_path / "real"
+    source_dir = staging_root / "circle" / "work"
+    source_dir.mkdir(parents=True)
+    real_root.mkdir()
+    config = SimpleNamespace(
+        storage=SimpleNamespace(library_path=str(staging_root)),
+    )
+    monkeypatch.setattr(routes_module, "get_config", lambda: config)
+    monkeypatch.setattr(
+        routes_module,
+        "_validate_real_library_config",
+        lambda _config: (
+            str(staging_root),
+            str(real_root),
+            SimpleNamespace(path=str(real_root)),
+        ),
+    )
+    monkeypatch.setattr(routes_module, "_trigger_kikoeru_scan_after_move", lambda _moved: None)
+
+    event_loop_thread = threading.get_ident()
+    move_threads: list[int] = []
+    ticks_during_move: list[int] = []
+    ticks = [0]
+    done = threading.Event()
+    original_rename = os.rename
+
+    def slow_rename(src, dst):
+        move_threads.append(threading.get_ident())
+        before = ticks[0]
+        time.sleep(0.2)
+        ticks_during_move.append(ticks[0] - before)
+        return original_rename(src, dst)
+
+    monkeypatch.setattr(routes_module.os, "rename", slow_rename)
+
+    async def run():
+        async def heartbeat():
+            while not done.is_set():
+                await asyncio.sleep(0.01)
+                ticks[0] += 1
+
+        heartbeat_task = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0.03)
+        try:
+            return await routes_module.move_to_real_library(
+                _FakeJsonRequest({"paths": [str(source_dir)]})
+            )
+        finally:
+            done.set()
+            await asyncio.sleep(0.02)
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    result = asyncio.run(run())
+
+    expected_target = real_root / "circle" / "work"
+    assert result["moved"] == [{"path": str(source_dir), "target": str(expected_target)}]
+    assert result["failed"] == []
+    assert expected_target.is_dir()
+    assert move_threads and move_threads[0] != event_loop_thread
+    assert ticks_during_move and ticks_during_move[0] > 0

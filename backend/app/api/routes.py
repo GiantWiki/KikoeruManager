@@ -2415,21 +2415,21 @@ def _library_index_maintenance_config() -> dict:
             100,
             min(
                 5000,
-                int(os.getenv("KIKOERUMANAGER_LIBRARY_INDEX_GENERATION_CLEANUP_CHUNK_SIZE", "1000") or 1000),
+                int(os.getenv("KIKOERUMANAGER_LIBRARY_INDEX_GENERATION_CLEANUP_CHUNK_SIZE", "5000") or 5000),
             ),
         ),
         "generation_max_chunks": max(
             1,
             min(
                 50,
-                int(os.getenv("KIKOERUMANAGER_LIBRARY_INDEX_GENERATION_CLEANUP_MAX_CHUNKS", "10") or 10),
+                int(os.getenv("KIKOERUMANAGER_LIBRARY_INDEX_GENERATION_CLEANUP_MAX_CHUNKS", "50") or 50),
             ),
         ),
         "generation_time_budget_seconds": max(
             1.0,
             min(
                 60.0,
-                float(os.getenv("KIKOERUMANAGER_LIBRARY_INDEX_GENERATION_CLEANUP_SECONDS", "15") or 15),
+                float(os.getenv("KIKOERUMANAGER_LIBRARY_INDEX_GENERATION_CLEANUP_SECONDS", "60") or 60),
             ),
         ),
         "rjcode_limit": max(
@@ -3273,6 +3273,11 @@ async def _scan_and_create_tasks(
         "skipped_processed_count": 0,
         "skipped_duplicate_count": 0,
     }
+    active_task_source_paths = {
+        task.source_path
+        for task in get_task_engine().get_all_tasks()
+        if task.status.value in ["pending", "processing"]
+    }
 
     # 使用 FileProcessor 统一处理目录
     tasks = await file_processor.process_directory(
@@ -3281,8 +3286,7 @@ async def _scan_and_create_tasks(
         is_processed=lambda path: (
             path in watcher.pending_files or
             watcher._is_file_processed(path) or
-            any(t.source_path == path and t.status.value in ["pending", "processing"]
-                for t in get_task_engine().get_all_tasks())
+            path in active_task_source_paths
         ),
         mark_processed=watcher._mark_file_processed,
         task_metadata={"target_library_id": target_library_id} if target_library_id else None,
@@ -15692,12 +15696,16 @@ async def move_to_real_library(request: Request):
                 rel = os.path.relpath(src, library_path)
                 dst = os.path.join(real_path, rel)
 
-                def _execute_move_item(source_path, target_path):
-                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                    try:
-                        os.rename(source_path, target_path)  # 同设备：原子移动
-                    except OSError:
-                        shutil.move(source_path, target_path)  # 跨设备：完整复制后才移除源
+                async def _execute_move_item(source_path, target_path):
+                    def _move_path_sync():
+                        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                        try:
+                            os.rename(source_path, target_path)  # 同设备：原子移动
+                        except OSError:
+                            shutil.move(source_path, target_path)  # 跨设备：完整复制后才移除源
+
+                    # 跨盘移动可能复制几十 GB；必须在工作线程执行，不能冻住整站事件循环。
+                    await asyncio.to_thread(_move_path_sync)
                     logger.info(f"[移库] {source_path} -> {target_path}")
                     results["moved"].append({"path": source_path, "target": target_path})
 
@@ -15725,7 +15733,7 @@ async def move_to_real_library(request: Request):
                                     "planned": True,
                                 })
                                 continue
-                            _execute_move_item(child_src, child_dst)
+                            await _execute_move_item(child_src, child_dst)
                         continue
                     skip_reason = "目标已存在，跳过（不覆盖）"
                     logger.info(f"[移库] 跳过 {src} -> {dst}: {skip_reason}")
@@ -15737,7 +15745,7 @@ async def move_to_real_library(request: Request):
                     continue
 
                 # 4. 执行移动（不删除任何其他内容）
-                _execute_move_item(src, dst)
+                await _execute_move_item(src, dst)
             except Exception as e:
                 logger.error(f"[移库] 移动失败 {src}: {e}", exc_info=True)
                 results["failed"].append({"path": src, "reason": str(e)})

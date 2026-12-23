@@ -467,29 +467,37 @@ class FileProcessor:
 
         # 收集所有待处理的压缩包
         archive_files = []
-        for root, dirs, files in os.walk(directory):
-            for file in files:
-                file_path = os.path.join(root, file)
 
-                # 检查是否已处理
-                if is_processed and is_processed(file_path):
+        def _collect_files_sync():
+            collected = []
+            for root, _dirs, files in os.walk(directory):
+                for file in files:
+                    collected.append(os.path.join(root, file))
+            return collected
+
+        # 大目录 / 慢盘上的 os.walk 和魔数读取放工作线程，避免阻塞事件循环。
+        candidate_files = await asyncio.to_thread(_collect_files_sync)
+        for file_path in candidate_files:
+            # 检查是否已处理
+            if is_processed and is_processed(file_path):
+                continue
+
+            # 先判压缩包，普通文件无需再做延迟任务的占用检查。
+            if not await asyncio.to_thread(self.is_archive, file_path):
+                continue
+            if await get_deferred_archive_service().is_source_claimed(file_path):
+                continue
+
+            # 检查文件大小
+            try:
+                file_size = os.path.getsize(file_path)
+                if file_size < 1024:  # 小于1KB，可能正在复制中
+                    logger.warning(f"[FileProcessor] 文件太小，跳过: {file_path} ({file_size} bytes)")
                     continue
+            except OSError:
+                continue
 
-                if await get_deferred_archive_service().is_source_claimed(file_path):
-                    continue
-
-                # 检查是否是压缩包
-                if self.is_archive(file_path):
-                    # 检查文件大小
-                    try:
-                        file_size = os.path.getsize(file_path)
-                        if file_size < 1024:  # 小于1KB，可能正在复制中
-                            logger.warning(f"[FileProcessor] 文件太小，跳过: {file_path} ({file_size} bytes)")
-                            continue
-                    except OSError:
-                        continue
-
-                    archive_files.append(file_path)
+            archive_files.append(file_path)
 
         logger.info(f"[FileProcessor] 找到 {len(archive_files)} 个待处理文件")
         if isinstance(report, dict):
